@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>경량 대용량 텍스트 뷰어 V2 (Desktop Text Reader)</title>
+  <meta name="description" content="GB 단위의 초대용량 텍스트 파일(소설 등)도 프리징 없이 청크 단위로 즉시 읽고, 바이트 오프셋 기준으로 읽은 위치를 자동 저장하는 고성능 리빙 텍스트 뷰어입니다.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- 전체 애플리케이션 컨테이너 -->
+  <div class="app-container" id="app-container">
+    
+    <!-- 1. 좌측 사이드바 (기록, 설정, 북마크, 검색) -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <h1 class="sidebar-title">
+          <span style="color:var(--accent-color); font-weight:800;">📖</span> 텍스트 뷰어 V2
+        </h1>
+        <button class="close-sidebar-btn" id="close-sidebar-btn" title="사이드바 닫기">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+
+      <!-- 탭 목록 메뉴 -->
+      <nav class="sidebar-tabs" aria-label="사이드바 메뉴">
+        <button class="tab-btn active" id="files-tab">파일</button>
+        <button class="tab-btn" id="search-tab">검색</button>
+        <button class="tab-btn" id="bookmarks-tab">북마크</button>
+        <button class="tab-btn" id="settings-tab">설정</button>
+      </nav>
+
+      <!-- 탭 내부 콘텐츠 -->
+      <div class="sidebar-content">
+        
+        <!-- 파일 탭 패널 -->
+        <section class="tab-panel active" id="files-panel" aria-label="최근 파일 리스트">
+          <div class="files-actions">
+            <button id="open-explorer-btn" class="files-action-btn primary">📂 파일 찾기 <small>폴더별 탐색</small></button>
+            <button id="open-library-btn" class="files-action-btn">📚 전체 텍스트 모아보기 <small>기기 안 TXT·EPUB·ZIP</small></button>
+            <button id="file-select-btn" class="files-action-link">시스템 파일 선택기로 열기</button>
+          </div>
+
+          <h2 class="settings-label" style="margin-top: 10px;">최근 읽은 파일</h2>
+          <ul class="recent-list" id="recent-list">
+            <!-- 최근 읽은 파일 목록이 동적으로 들어옴 -->
+          </ul>
+        </section>
+
+        <!-- 검색 탭 패널 -->
+        <section class="tab-panel" id="search-panel" aria-label="텍스트 검색">
+          <div class="search-input-wrapper">
+            <input type="text" class="search-input" id="search-input" placeholder="검색어를 입력하세요..." aria-label="검색어 입력">
+            <button class="search-btn" id="search-btn">검색</button>
+          </div>
+          <label class="search-options">
+            <input type="checkbox" id="search-case">
+            <span>대소문자 구분 (Case Sensitive)</span>
+          </label>
+          <div class="search-progress-bar" id="search-progress">
+            <div class="search-progress-fill" id="search-progress-fill"></div>
+          </div>
+          <ul class="search-results-list" id="search-results-list">
+            <!-- 검색 결과 목록이 동적으로 들어옴 -->
+          </ul>
+        </section>
+
+        <!-- 북마크 탭 패널 -->
+        <section class="tab-panel" id="bookmarks-panel" aria-label="북마크 목록">
+          <ul class="bookmark-list" id="bookmark-list">
+            <!-- 북마크 목록이 동적으로 들어옴 -->
+          </ul>
+        </section>
+
+        <!-- 설정 탭 패널 -->
+        <section class="tab-panel" id="settings-panel" aria-label="뷰어 환경설정">
+          
+          <!-- 테마 선택 -->
+          <div class="settings-group">
+            <span class="settings-label">테마 모드</span>
+            <div class="theme-picker-grid">
+              <button class="theme-opt-btn active" data-theme-val="light" style="--bg:#ffffff; --fg:#212529;">
+                <span class="theme-color-circle" style="background:#ffffff;"></span>
+                <span>라이트</span>
+              </button>
+              <button class="theme-opt-btn" data-theme-val="cream" style="--bg:#fdf6e3; --fg:#586e75;">
+                <span class="theme-color-circle" style="background:#fdf6e3;"></span>
+                <span>웜크림</span>
+              </button>
+              <button class="theme-opt-btn" data-theme-val="sepia" style="--bg:#f4ecd8; --fg:#433422;">
+                <span class="theme-color-circle" style="background:#f4ecd8;"></span>
+                <span>세피아</span>
+              </button>
+              <button class="theme-opt-btn" data-theme-val="forest" style="--bg:#141f1a; --fg:#d2ebe0;">
+                <span class="theme-color-circle" style="background:#141f1a;"></span>
+                <span>포레스트</span>
+              </button>
+              <button class="theme-opt-btn" data-theme-val="obsidian" style="--bg:#0c0c0d; --fg:#e3e3e6;">
+                <span class="theme-color-circle" style="background:#0c0c0d;"></span>
+                <span>옵시디언</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 글꼴 유형 변경 -->
+          <div class="settings-group">
+            <label class="settings-label" for="font-family-select">글꼴 선택</label>
+            <select class="settings-control" id="font-family-select">
+              <option value="serif">바탕체 (Lora, Noto Serif KR)</option>
+              <option value="sans-serif">고딕체 (Inter, Outfit)</option>
+              <option value="monospace">코딩 글꼴 (JetBrains Mono)</option>
+            </select>
+          </div>
+
+          <!-- 글자 크기 변경 -->
+          <div class="settings-group">
+            <span class="settings-label">글자 크기</span>
+            <div class="font-size-adjuster">
+              <button class="font-size-btn" id="font-size-dec" title="작게">-</button>
+              <span class="font-size-display" id="font-size-val">18px</span>
+              <button class="font-size-btn" id="font-size-inc" title="크게">+</button>
+            </div>
+          </div>
+
+          <!-- 줄 간격 변경 -->
+          <div class="settings-group">
+            <label class="settings-label" for="line-height-select">줄 간격</label>
+            <select class="settings-control" id="line-height-select">
+              <option value="1.5">좁게 (1.5)</option>
+              <option value="1.75">보통 (1.75)</option>
+              <option value="1.9">넓게 (1.9)</option>
+              <option value="2.1">매우 넓게 (2.1)</option>
+            </select>
+          </div>
+
+          <!-- 문단 여백 변경 -->
+          <div class="settings-group">
+            <span class="settings-label">문단 간격</span>
+            <div style="display:flex; align-items:center; gap:12px; width:100%; margin-top:4px;">
+              <input type="range" id="para-spacing-slider" min="0.0" max="4.0" step="0.1" value="1.5" style="flex:1; -webkit-appearance:none; appearance:none; height:4px; border-radius:2px; background:var(--panel-border); outline:none; cursor:pointer;" aria-label="문단 간격 조절">
+              <span id="para-spacing-val" style="font-size:0.85rem; font-weight:600; min-width:45px; text-align:right;">1.5em</span>
+            </div>
+          </div>
+
+          <!-- 인코딩 형식 강제 선택 -->
+          <div class="settings-group">
+            <label class="settings-label" for="encoding-select">텍스트 인코딩</label>
+            <select class="settings-control" id="encoding-select">
+              <option value="utf-8">자동 감지 (UTF-8 / EUC-KR)</option>
+              <option value="euc-kr">EUC-KR / CP949 (레거시 한국어)</option>
+              <option value="utf-16le">UTF-16 Little Endian</option>
+              <option value="utf-16be">UTF-16 Big Endian</option>
+            </select>
+          </div>
+
+          <!-- 로드 단위(청크 크기) 변경 -->
+          <div class="settings-group">
+            <label class="settings-label" for="chunk-size-select">한 번에 읽을 단위 (Chunk Size)</label>
+            <select class="settings-control" id="chunk-size-select">
+              <option value="50">50 KB (가장 빠름)</option>
+              <option value="100">100 KB (균형있음)</option>
+              <option value="250">250 KB (기본값)</option>
+              <option value="500">500 KB (많은 화면)</option>
+              <option value="1000">1 MB (기기 고사양)</option>
+            </select>
+          </div>
+
+          <!-- 터치 및 볼륨키 편의 조작 설정 -->
+          <div class="settings-group" style="margin-top:20px; border-top:1px solid var(--border-color); padding-top:15px;">
+            <span class="settings-label" style="display:flex; justify-content:space-between; align-items:center;">
+              <span>터치로 페이지 넘기기</span>
+              <label class="switch-toggle" style="position:relative; display:inline-block; width:44px; height:22px; cursor:pointer;">
+                <input type="checkbox" id="touch-page-enable" style="opacity:0; width:0; height:0;">
+                <span class="slider-round" style="position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0; background-color:#ccc; transition:.4s; border-radius:34px;"></span>
+              </label>
+            </span>
+          </div>
+
+          <div class="settings-group" id="touch-layout-group" style="display:none; flex-direction:column; gap:6px;">
+            <label class="settings-label" for="touch-layout-select" style="font-size:0.75rem;">터치 영역 방식</label>
+            <select class="settings-control" id="touch-layout-select" style="font-size:0.8rem; padding:8px;">
+              <option value="left-right">왼쪽(이전) / 오른쪽(다음) 방식</option>
+              <option value="top-bottom">위(이전) / 아래(다음) 방식</option>
+            </select>
+          </div>
+
+          <div class="settings-group">
+            <span class="settings-label" style="display:flex; justify-content:space-between; align-items:center;">
+              <span>볼륨 키로 페이지 넘기기</span>
+              <label class="switch-toggle" style="position:relative; display:inline-block; width:44px; height:22px; cursor:pointer;">
+                <input type="checkbox" id="volume-page-enable" style="opacity:0; width:0; height:0;">
+                <span class="slider-round" style="position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0; background-color:#ccc; transition:.4s; border-radius:34px;"></span>
+              </label>
+            </span>
+          </div>
+
+          <div class="settings-group">
+            <span class="settings-label" style="display:flex; justify-content:space-between; align-items:center;">
+              <span>읽는 동안 화면 꺼짐 방지</span>
+              <label class="switch-toggle" style="position:relative; display:inline-block; width:44px; height:22px; cursor:pointer;">
+                <input type="checkbox" id="keep-screen-enable" style="opacity:0; width:0; height:0;">
+                <span class="slider-round" style="position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0; background-color:#ccc; transition:.4s; border-radius:34px;"></span>
+              </label>
+            </span>
+          </div>
+
+          <!-- 기기 간 진행도 동기화 -->
+          <div class="settings-group" style="margin-top:20px; border-top:1px solid var(--border-color); padding-top:15px;">
+            <span class="settings-label" style="display:flex; justify-content:space-between; align-items:center;">
+              <span>기기 간 진행도 동기화</span>
+              <label class="switch-toggle" style="position:relative; display:inline-block; width:44px; height:22px; cursor:pointer;">
+                <input type="checkbox" id="sync-enable" style="opacity:0; width:0; height:0;">
+                <span class="slider-round" style="position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0; background-color:#ccc; transition:.4s; border-radius:34px;"></span>
+              </label>
+            </span>
+            <div id="sync-form-container" style="display:none; flex-direction:column; gap:8px; margin-top:10px;">
+              <label class="settings-label" style="font-size:0.75rem;" for="sync-server-url">동기화 서버 URL</label>
+              <input type="url" class="settings-control" id="sync-server-url" placeholder="https://api.example.com/sync" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+              <label class="settings-label" style="font-size:0.75rem;" for="sync-api-key">식별 토큰 / 패스워드</label>
+              <input type="password" class="settings-control" id="sync-api-key" placeholder="개인 보안 키 입력" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+              <div style="font-size:0.7rem; color:var(--text-muted); line-height:1.4; margin-top:4px;">
+                ※ 기기 간 동일한 텍스트 파일(파일명+크기 매칭)을 열면, 마지막으로 읽던 위치를 실시간 병합/동기화합니다.
+              </div>
+            </div>
+          </div>
+
+        </section>
+      </div>
+    </aside>
+
+    <!-- 숨겨진 오리지널 파일 선택 버튼 -->
+    <input type="file" id="file-input" style="display: none;" accept=".txt,.epub,.zip">
+
+    <!-- 2. 우측 메인 리더 영역 -->
+    <main class="viewer-area" id="viewer-area">
+      
+      <!-- 상단 컨트롤 오버레이 (헤더) -->
+      <header class="viewer-header" id="viewer-header">
+        <div class="header-left">
+          <button class="toggle-sidebar-btn" id="toggle-sidebar-btn" title="사이드바 열기/닫기">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+          </button>
+          <span class="file-title-display" id="file-title-display">열린 파일 없음</span>
+          <button class="header-bookmark-btn" id="bookmark-float-btn" title="이 위치 북마크에 추가" style="display: none;" aria-label="북마크 추가">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
+          </button>
+        </div>
+        <div class="header-right">
+          <button class="toggle-sidebar-btn" id="header-explorer-btn" title="파일 찾기" aria-label="파일 찾기">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- 웰컴 스크린 (최초 열었을 시 표기) -->
+      <div class="welcome-screen" id="welcome-screen">
+        <div class="home-wrap">
+          <div class="home-logo">📖 텍스트 뷰어</div>
+
+          <div class="home-continue" id="home-continue" role="button" tabindex="0" style="display:none;">
+            <div class="home-continue-label">이어 읽기</div>
+            <div class="home-continue-name" id="home-continue-name"></div>
+            <div class="home-progress"><div class="home-progress-fill" id="home-continue-fill"></div></div>
+            <div class="home-continue-meta" id="home-continue-meta"></div>
+          </div>
+
+          <div class="home-actions">
+            <button class="home-action primary" id="welcome-drop-zone">
+              <span class="home-action-icon">📂</span>
+              <span class="home-action-title">파일 찾기</span>
+              <span class="home-action-desc">폴더별로 탐색</span>
+            </button>
+            <button class="home-action" id="home-library-btn">
+              <span class="home-action-icon">📚</span>
+              <span class="home-action-title">전체 텍스트</span>
+              <span class="home-action-desc">기기 안 모든 TXT·EPUB</span>
+            </button>
+          </div>
+
+          <div class="home-section-title">최근 읽은 파일</div>
+          <ul class="home-recent" id="home-recent"></ul>
+
+          <button class="home-link" id="home-system-picker">시스템 파일 선택기로 열기</button>
+        </div>
+      </div>
+
+      <!-- 리더 뷰포트 (독서 텍스트 영역) -->
+      <div class="reader-viewport" id="reader-viewport" style="display: none;" tabindex="0">
+        <article class="reader-container" id="reader-container">
+          <!-- 텍스트 내용물이 문단(p.reader-para) 단위로 삽입됨 -->
+        </article>
+      </div>
+
+      <!-- 하단 컨트롤 오버레이 (푸터) -->
+      <footer class="viewer-footer" id="viewer-footer">
+        <div class="footer-left">
+          <span id="progress-percent" style="font-weight:600; color:var(--accent-color);">0.0%</span>
+          <span id="offset-display" style="display:inline-block; font-size:0.75rem;">0 B / 0 B</span>
+        </div>
+        
+        <div class="progress-slider-container">
+          <input type="range" class="progress-slider" id="progress-slider" min="0" max="100" step="0.1" value="0" aria-label="독서 진행률 조절">
+        </div>
+
+        <div class="footer-right">
+          <button class="nav-btn" id="prev-chunk-btn" title="이전 페이지 로드" disabled>
+            <span>▲ 이전</span>
+          </button>
+          <button class="nav-btn" id="next-chunk-btn" title="다음 페이지 로드" disabled>
+            <span>다음 ▼</span>
+          </button>
+        </div>
+      </footer>
+
+      <!-- 드래그 드롭 오버레이 -->
+      <div class="drop-overlay" id="drop-overlay">
+        <div class="drop-overlay-content">
+          <div class="drop-overlay-title">파일 놓기</div>
+          <div style="color:var(--text-muted); font-size:0.9rem;">여기에 텍스트 파일을 떨어뜨리면 즉시 읽기를 시작합니다.</div>
+        </div>
+      </div>
+
+    </main>
+
+    <!-- ZIP 압축 해제 결과 및 파일 선택 모달 -->
+    <div id="zip-modal-overlay" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:9999; align-items:center; justify-content:center; padding:16px;">
+      <div style="background:var(--bg-color); color:var(--text-color); border:1px solid var(--panel-border); border-radius:12px; width:100%; max-width:440px; max-height:80vh; display:flex; flex-direction:column; box-shadow:0 12px 32px rgba(0,0,0,0.35); overflow:hidden;">
+        <div style="padding:14px 16px; border-bottom:1px solid var(--panel-border); display:flex; align-items:center; justify-content:space-between;">
+          <div style="font-weight:700; font-size:0.95rem;" id="zip-modal-title">📦 압축 해제 완료</div>
+          <button id="zip-modal-close" style="background:none; border:none; color:var(--text-muted); font-size:1.3rem; cursor:pointer; line-height:1;">×</button>
+        </div>
+        <div id="zip-modal-desc" style="padding:10px 16px; font-size:0.75rem; color:var(--text-muted); border-bottom:1px solid var(--panel-border); word-break:break-all;"></div>
+        <ul id="zip-modal-list" style="list-style:none; margin:0; padding:8px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:6px;"></ul>
+        <div style="padding:10px 16px; border-top:1px solid var(--panel-border); display:flex; justify-content:flex-end; gap:8px;">
+          <button id="zip-modal-explorer-btn" style="padding:7px 12px; border-radius:6px; border:1px solid var(--accent-color); background:var(--accent-light); color:var(--accent-color); font-size:0.8rem; font-weight:600; cursor:pointer;">탐색기 목록에서 보기</button>
+          <button id="zip-modal-cancel-btn" style="padding:7px 12px; border-radius:6px; border:1px solid var(--panel-border); background:var(--panel-bg); color:var(--text-color); font-size:0.8rem; cursor:pointer;">닫기</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 모바일 사이드바 바깥 영역 (터치 시 닫기) -->
+    <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+    <!-- 전체화면 내장 파일 탐색기 -->
+    <div class="fx-overlay" id="fx-overlay" aria-hidden="true">
+      <div class="fx-header">
+        <button class="fx-icon-btn" id="fx-back-btn" title="뒤로" aria-label="뒤로">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+        </button>
+        <div class="fx-title">파일 찾기</div>
+        <button class="fx-icon-btn" id="fx-pin-btn" title="이 폴더를 즐겨찾기에 고정" aria-label="즐겨찾기 고정">☆</button>
+        <button class="fx-icon-btn" id="fx-close-btn" title="닫기" aria-label="닫기">✕</button>
+      </div>
+
+      <div class="fx-tabs">
+        <button class="fx-tab active" data-fx-tab="folder">📁 폴더</button>
+        <button class="fx-tab" data-fx-tab="library">📚 전체 텍스트</button>
+      </div>
+
+      <div class="fx-perm-banner" id="fx-perm-banner" style="display:none;">
+        <div class="fx-perm-text">
+          <strong>저장소 접근 권한이 필요해요</strong>
+          <span>"모든 파일 접근"을 허용하면 앱 안에서 바로 TXT·EPUB 파일을 찾을 수 있습니다.</span>
+        </div>
+        <button class="fx-perm-btn" id="fx-perm-btn">권한 허용</button>
+      </div>
+
+      <!-- 폴더 보기 -->
+      <div class="fx-view active" id="fx-folder-view">
+        <div class="fx-chips" id="fx-chips"></div>
+        <div class="fx-breadcrumb" id="fx-breadcrumb"></div>
+        <div class="fx-toolbar">
+          <input type="search" class="fx-input" id="fx-filter" placeholder="이 폴더에서 이름 검색" aria-label="이 폴더에서 이름 검색">
+          <select class="fx-select" id="fx-sort" aria-label="정렬">
+            <option value="name">이름순</option>
+            <option value="date">최근 수정순</option>
+            <option value="size">크기순</option>
+          </select>
+        </div>
+        <div class="fx-toolbar fx-toolbar-sub">
+          <label class="fx-check"><input type="checkbox" id="fx-textonly"> 텍스트 있는 폴더만</label>
+          <span class="fx-hint" id="fx-folder-hint"></span>
+        </div>
+        <ul class="fx-list" id="fx-list"></ul>
+      </div>
+
+      <!-- 전체 텍스트 (서재) 보기 -->
+      <div class="fx-view" id="fx-library-view">
+        <div class="fx-toolbar">
+          <input type="search" class="fx-input" id="fx-lib-search" placeholder="모든 텍스트 파일 이름 검색" aria-label="모든 텍스트 파일 이름 검색">
+          <select class="fx-select" id="fx-lib-sort" aria-label="정렬">
+            <option value="date">최근 수정순</option>
+            <option value="name">이름순</option>
+            <option value="size">크기순</option>
+            <option value="folder">폴더별</option>
+          </select>
+        </div>
+        <div class="fx-type-chips" id="fx-type-chips">
+          <button class="fx-type-chip active" data-type="all">전체</button>
+          <button class="fx-type-chip" data-type="txt">TXT</button>
+          <button class="fx-type-chip" data-type="epub">EPUB</button>
+          <button class="fx-type-chip" data-type="zip">ZIP</button>
+          <button class="fx-type-chip" data-type="reading">읽는 중</button>
+          <button class="fx-type-chip" data-type="unread">안 읽음</button>
+        </div>
+        <div class="fx-lib-status">
+          <span id="fx-lib-status-text">스캔 전</span>
+          <button class="fx-rescan-btn" id="fx-rescan-btn">다시 스캔</button>
+        </div>
+        <ul class="fx-list" id="fx-lib-list"></ul>
+      </div>
+
+      <div class="fx-footer">
+        <button class="fx-footer-btn" id="fx-system-picker-btn">시스템 파일 선택기 사용</button>
+      </div>
+    </div>
+
+    <!-- 플로팅 토스트 메시지 팝업 -->
+    <div class="toast" id="toast" role="alert" aria-live="polite">메시지</div>
+
+  </div>
+
+  <!-- 비즈니스 로직 스크립트 연결 -->
+  <script src="db.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
