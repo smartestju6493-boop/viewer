@@ -92,6 +92,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // 사용자 글꼴(TTF/OTF) 가져오기
+    val fontPickLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uri = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
+        if (uri == null) {
+            postJs("javascript:if(window.onFontImported) window.onFontImported(null);")
+        } else {
+            Thread { importFontFromUri(uri) }.start()
+        }
+    }
+
     private fun handleIncomingUri(uri: Uri) {
         try {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -335,6 +347,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        // 앱이 백그라운드로 갈 때 진행도 동기화 즉시 업로드
+        if (isPageLoaded && ::webView.isInitialized) {
+            webView.evaluateJavascript("javascript:if(window.onAndroidPause) window.onAndroidPause();", null)
+        }
+    }
+
     private var searchThread: Thread? = null
 
     fun startAndroidSearch(uriStr: String, query: String, caseSensitive: Boolean, encoding: String) {
@@ -515,6 +535,177 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             val errorMsg = e.message ?: "Unknown search error"
             postJs("javascript:if(window.onAndroidSearchError) window.onAndroidSearchError(${JSONObject.quote(errorMsg)});")
+        }
+    }
+
+    /* ---------------- 목차(화/장) 자동 생성 ---------------- */
+
+    private var tocThread: Thread? = null
+
+    fun startTocScan(uriStr: String, encoding: String, pattern: String) {
+        tocThread?.interrupt()
+        if (pattern.isEmpty()) return
+        tocThread = Thread { performTocScan(uriStr, encoding, pattern) }.apply { start() }
+    }
+
+    /**
+     * 파일 전체를 줄 단위로 훑어 목차 패턴과 일치하는 짧은 줄의 바이트 위치를 수집한다.
+     * 결과: window.onTocResult([{title, offset}], truncated) / 진행: window.onTocProgress(pct)
+     */
+    private fun performTocScan(uriStr: String, encoding: String, pattern: String) {
+        val actualPath = getEpubCachePath(this, uriStr, encoding)
+        val isEpub = uriStr.contains(".epub", ignoreCase = true) || androidBridge.getFileName(uriStr).endsWith(".epub", ignoreCase = true)
+        val enc = if (isEpub) "utf-8" else encoding
+        val encLower = enc.lowercase()
+        val isUtf16Le = encLower.contains("utf-16le") || encLower == "utf-16"
+        val isUtf16Be = encLower.contains("utf-16be")
+        val isUtf16 = isUtf16Le || isUtf16Be
+        val charset = resolveCharset(enc)
+
+        val regex = try {
+            java.util.regex.Pattern.compile(
+                pattern,
+                java.util.regex.Pattern.MULTILINE or java.util.regex.Pattern.CASE_INSENSITIVE or java.util.regex.Pattern.UNICODE_CASE
+            )
+        } catch (e: Exception) {
+            postJs("javascript:if(window.onTocError) window.onTocError(${JSONObject.quote("목차 패턴이 올바르지 않습니다: " + (e.message ?: ""))});")
+            return
+        }
+
+        val fileSize = if (isEpub && actualPath.startsWith("/")) File(actualPath).length() else androidBridge.getFileSize(uriStr)
+        val maxEntries = 10000
+        val maxTitleLen = 60
+        val entries = JSONArray()
+
+        fun scanSegment(bytes: ByteArray, len: Int, absStart: Long): Boolean {
+            if (len <= 0) return true
+            val text = String(bytes, 0, len, charset)
+            val m = regex.matcher(text)
+            var prevIdx = 0
+            var prevByte = 0L
+            while (m.find()) {
+                if (Thread.currentThread().isInterrupted) return false
+                val idx = m.start()
+                var lineEnd = text.indexOf('\n', idx)
+                if (lineEnd < 0) lineEnd = text.length
+                val title = text.substring(idx, lineEnd).replace("\r", "").trim()
+                if (title.isEmpty() || title.length > maxTitleLen) continue
+                prevByte += text.substring(prevIdx, idx).toByteArray(charset).size.toLong()
+                prevIdx = idx
+                entries.put(JSONObject().put("title", title).put("offset", absStart + prevByte))
+                if (entries.length() >= maxEntries) return false
+            }
+            return true
+        }
+
+        fun lastLineBoundary(buf: ByteArray, len: Int): Int {
+            if (isUtf16) {
+                var i = (len - 2) - ((len - 2) % 2)
+                while (i >= 0) {
+                    val nl = if (isUtf16Le) (buf[i] == 10.toByte() && buf[i + 1] == 0.toByte())
+                             else (buf[i] == 0.toByte() && buf[i + 1] == 10.toByte())
+                    if (nl) return i + 2
+                    i -= 2
+                }
+                return -1
+            }
+            var i = len - 1
+            while (i >= 0) {
+                if (buf[i] == 10.toByte()) return i + 1
+                i--
+            }
+            return -1
+        }
+
+        try {
+            val inputStream = if (isEpub && actualPath.startsWith("/")) FileInputStream(File(actualPath)) else openUriOrFileStream(uriStr)
+            if (inputStream == null) {
+                postJs("javascript:if(window.onTocError) window.onTocError('파일을 열 수 없습니다.');")
+                return
+            }
+            var truncated = false
+            inputStream.use { stream ->
+                val chunkSize = 1024 * 1024
+                var work = ByteArray(chunkSize * 2)
+                var workLen = 0
+                var workAbsStart = 0L
+                var readTotal = 0L
+                val readBuf = ByteArray(chunkSize)
+                var lastProgressAt = 0L
+                while (true) {
+                    if (Thread.currentThread().isInterrupted) return
+                    val n = stream.read(readBuf)
+                    if (n == -1) break
+                    if (n == 0) continue
+                    if (workLen + n > work.size) work = work.copyOf(maxOf(work.size * 2, workLen + n))
+                    System.arraycopy(readBuf, 0, work, workLen, n)
+                    workLen += n
+                    readTotal += n
+                    var cut = lastLineBoundary(work, workLen)
+                    if (cut <= 0 && workLen >= chunkSize * 4) {
+                        cut = workLen - (workLen % 2) // 줄바꿈 없는 거대한 줄은 목차가 아니므로 그냥 넘김
+                    }
+                    if (cut > 0) {
+                        if (!scanSegment(work, cut, workAbsStart)) {
+                            truncated = entries.length() >= maxEntries
+                            break
+                        }
+                        System.arraycopy(work, cut, work, 0, workLen - cut)
+                        workLen -= cut
+                        workAbsStart += cut
+                    }
+                    val now = System.currentTimeMillis()
+                    if (fileSize > 0 && now - lastProgressAt > 200) {
+                        lastProgressAt = now
+                        val pct = minOf(100L, readTotal * 100 / fileSize).toInt()
+                        postJs("javascript:if(window.onTocProgress) window.onTocProgress($pct);")
+                    }
+                }
+                if (!truncated && workLen > 0 && !Thread.currentThread().isInterrupted) {
+                    scanSegment(work, workLen, workAbsStart)
+                    truncated = entries.length() >= maxEntries
+                }
+            }
+            if (Thread.currentThread().isInterrupted) return
+            postJs("javascript:if(window.onTocResult) window.onTocResult(${entries}, $truncated);")
+        } catch (e: Exception) {
+            postJs("javascript:if(window.onTocError) window.onTocError(${JSONObject.quote(e.message ?: "목차 생성 실패")});")
+        }
+    }
+
+    /* ---------------- 사용자 글꼴 ---------------- */
+
+    fun fontsDir(): File = File(filesDir, "fonts").apply { mkdirs() }
+
+    fun launchFontPicker() {
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            fontPickLauncher.launch(intent)
+        } catch (e: Exception) {
+            postJs("javascript:if(window.onFontImported) window.onFontImported(null);")
+        }
+    }
+
+    private fun importFontFromUri(uri: Uri) {
+        try {
+            val rawName = androidBridge.getFileName(uri.toString())
+            val lower = rawName.lowercase()
+            if (!(lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".woff") || lower.endsWith(".woff2"))) {
+                postJs("javascript:if(window.onFontImportError) window.onFontImportError('TTF, OTF, WOFF 글꼴 파일만 추가할 수 있습니다.');")
+                return
+            }
+            val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            val target = File(fontsDir(), safeName)
+            contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { out -> input.copyTo(out) }
+            } ?: throw Exception("글꼴 파일을 읽을 수 없습니다.")
+            val obj = JSONObject().put("name", safeName).put("url", "file://" + target.absolutePath)
+            postJs("javascript:if(window.onFontImported) window.onFontImported($obj);")
+        } catch (e: Exception) {
+            postJs("javascript:if(window.onFontImportError) window.onFontImportError(${JSONObject.quote(e.message ?: "글꼴 추가 실패")});")
         }
     }
 
@@ -1440,6 +1631,33 @@ class AndroidBridge(private val activity: MainActivity) {
     }
 
     /* ---------- 내장 탐색기 / 서재 지원 ---------- */
+
+    /* ---------- 목차 / 글꼴 ---------- */
+
+    @JavascriptInterface
+    fun scanToc(uriStr: String, encoding: String, pattern: String) = activity.startTocScan(uriStr, encoding, pattern)
+
+    @JavascriptInterface
+    fun importFont() = activity.runOnUiThread { activity.launchFontPicker() }
+
+    @JavascriptInterface
+    fun listFonts(): String {
+        val arr = org.json.JSONArray()
+        activity.fontsDir().listFiles()?.sortedBy { it.name.lowercase() }?.forEach { f ->
+            arr.put(JSONObject().put("name", f.name).put("url", "file://" + f.absolutePath))
+        }
+        return arr.toString()
+    }
+
+    @JavascriptInterface
+    fun deleteFont(name: String): Boolean {
+        return try {
+            val f = File(activity.fontsDir(), name)
+            f.canonicalPath.startsWith(activity.fontsDir().canonicalPath) && f.delete()
+        } catch (e: Exception) {
+            false
+        }
+    }
 
     @JavascriptInterface
     fun hasStoragePermission(): Boolean = activity.hasStoragePermission()

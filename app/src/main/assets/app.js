@@ -46,7 +46,18 @@ const state = {
     librarySort: 'date',
     explorerTextOnly: true,
     explorerTab: 'folder',
-    lastExplorerPath: null
+    lastExplorerPath: null,
+    // v4
+    tocPattern: '',
+    autoScrollSpeed: 5,
+    blankLines: 'keep',
+    mergeLines: false,
+    indent: 0,
+    fileStatus: {},
+    hideDone: false,
+    syncProvider: 'gist',
+    syncGistToken: '',
+    syncGistId: ''
   },
   
   // 검색 상태
@@ -579,7 +590,7 @@ function renderChunk(chunkData, append = false, prepend = false) {
     state.loadedChunks = [];
   }
 
-  chunkData.paragraphs.forEach((p) => {
+  transformParagraphs(chunkData.paragraphs).forEach((p) => {
     const pEl = document.createElement('p');
     pEl.textContent = p.text || '\u00A0';
     pEl.setAttribute('data-offset', p.offset);
@@ -635,6 +646,7 @@ function updateNavigationUI() {
 
   DOM.prevChunkBtn.disabled = !firstChunk || firstChunk.start <= 0;
   DOM.nextChunkBtn.disabled = !lastChunk || lastChunk.end >= fileSize;
+  updateCurrentChapter();
 }
 
 function formatBytes(bytes) {
@@ -771,82 +783,7 @@ function generateFileKey(name, size, lastModified) {
   return `${name}_${size}_${lastModified}`;
 }
 
-// 서버로 현재 오프셋 업로드
-async function syncUploadProgress() {
-  if (!state.settings.syncEnable || !state.settings.syncServerUrl || !state.fileKey) return;
-  
-  const payload = {
-    fileKey: state.fileKey,
-    fileName: state.isAndroid ? state.androidFileName : (state.isNative ? state.nativeFileName : (state.file ? state.file.name : '')),
-    fileSize: state.isAndroid ? state.androidFileSize : (state.isNative ? state.nativeFileSize : (state.file ? state.file.size : 0)),
-    offset: state.currentOffset,
-    timestamp: Date.now()
-  };
-  
-  try {
-    const headers = { 'Content-Type': 'application/json' };
-    if (state.settings.syncApiKey) {
-      headers['Authorization'] = `Bearer ${state.settings.syncApiKey}`;
-    }
-    
-    await fetch(state.settings.syncServerUrl, {
-      method: 'POST',
-      headers: headers,
-      body: JSON.stringify(payload)
-    });
-  } catch (e) {
-    console.warn('Failed to upload sync progress', e);
-  }
-}
-
-const debouncedSyncUpload = debounce(syncUploadProgress, 3000);
-
-// 서버에서 진행 오프셋 가져와 비교 후 복구 제안
-async function checkSyncProgress() {
-  if (!state.settings.syncEnable || !state.settings.syncServerUrl || !state.fileKey) return;
-  
-  try {
-    const headers = {};
-    if (state.settings.syncApiKey) {
-      headers['Authorization'] = `Bearer ${state.settings.syncApiKey}`;
-    }
-    
-    const url = new URL(state.settings.syncServerUrl);
-    url.searchParams.append('fileKey', state.fileKey);
-    
-    const response = await fetch(url.toString(), {
-      method: 'GET',
-      headers: headers
-    });
-    
-    if (response.ok) {
-      const data = await response.json();
-      if (data && data.offset !== undefined) {
-        const serverOffset = parseInt(data.offset, 10);
-        const serverTime = data.timestamp || 0;
-        
-        let localTime = 0;
-        const currentSavedData = localStorage.getItem(`progress_${state.fileKey}`);
-        if (currentSavedData) {
-          try { localTime = JSON.parse(currentSavedData).savedAt || 0; } catch (e) {}
-        }
-        
-        if (Math.abs(serverOffset - state.currentOffset) > 200 && serverTime > localTime) {
-          const fileSize = state.isAndroid ? state.androidFileSize : (state.isNative ? state.nativeFileSize : (state.file ? state.file.size : 0));
-          const serverPercent = ((serverOffset / fileSize) * 100).toFixed(1);
-          
-          const confirmJump = confirm(`다른 기기에서 마지막으로 읽은 기록이 존재합니다.\n\n이동할 위치: ${serverPercent}% (${formatBytes(serverOffset)})\n\n이 위치로 이동하시겠습니까?`);
-          if (confirmJump) {
-            await jumpToOffset(serverOffset);
-            showToast('동기화된 위치로 이동했습니다.');
-          }
-        }
-      }
-    }
-  } catch (e) {
-    console.warn('Failed to query sync progress', e);
-  }
-}
+const debouncedSyncUpload = debounce(() => syncUploadProgress(false), 3000);
 
 // 통합 진행도/설정 보존 함수
 async function saveProgressToStorage() {
@@ -857,7 +794,13 @@ async function saveProgressToStorage() {
 
   // 최근 읽은 파일 목록 데이터 구성 (개수 제한 없이 모든 기록 보존)
   const recents = getRecentFilesList();
+  const prevRec = recents.find(item => item.key === state.fileKey);
   const filtered = recents.filter(item => item.key !== state.fileKey);
+  // readAt: 읽는 위치가 실제로 바뀐 시각 (파일을 열기만 한 경우는 갱신하지 않음 → 동기화 비교 기준)
+  let readAt;
+  if (prevRec && prevRec.offset === state.currentOffset) readAt = prevRec.readAt || 0;
+  else if (!prevRec && !state.currentOffset) readAt = 0;
+  else readAt = Date.now();
   filtered.unshift({
     key: state.fileKey,
     name: fileName,
@@ -865,6 +808,7 @@ async function saveProgressToStorage() {
     offset: state.currentOffset,
     encoding: state.encoding,
     date: Date.now(),
+    readAt,
     nativePath: state.isNative ? state.nativePath : ''
   });
 
@@ -1104,12 +1048,18 @@ async function loadRecentFile(recentItem) {
 
   // A. 네이티브 이어 열기
   if (state.isNative && recentItem.nativePath) {
+    let ok = false;
     try {
-      await openNativePath(recentItem.nativePath, recentItem.offset, recentItem.encoding);
-      return;
+      ok = await openNativePath(recentItem.nativePath, recentItem.offset, recentItem.encoding, true);
     } catch (err) {
       console.warn('Native path load failed', err);
     }
+    if (ok) return;
+    showToast('파일을 찾을 수 없습니다. 이동·삭제되었는지 확인해 주세요.');
+    state.pendingOffset = recentItem.offset;
+    state.pendingEncoding = recentItem.encoding;
+    openExplorer('folder', fxDirname(recentItem.nativePath));
+    return;
   }
 
   // B. 브라우저 이어 열기 (기존 IndexedDB handle 복구)
@@ -1474,9 +1424,8 @@ async function openAndroidUri(uri, offset = 0, encoding = '', silentFail = false
       saveProgressToStorage();
       loadBookmarksFromStorage();
       
-      // 동기화 오프셋 체크
-      checkSyncProgress();
     }
+    onReaderFileOpened();
     syncNativeReaderFlags();
     setTimeout(() => {
       state.isJumping = false;
@@ -1562,6 +1511,10 @@ window.onPythonSearchDone = function () {
   if (DOM.searchResultsList.children.length === 0) {
     DOM.searchResultsList.innerHTML = '<li class="no-data-msg">일치하는 결과가 없습니다.</li>';
   }
+};
+
+window.onPythonSearchLimit = function (limit) {
+  if (window.onAndroidSearchLimit) window.onAndroidSearchLimit(limit);
 };
 
 window.onPythonSearchError = function (errorMsg) {
@@ -1757,43 +1710,56 @@ async function openTextFile(file, targetOffset = 0, customEncoding = '') {
   DOM.bookmarkFloatBtn.style.display = 'flex';
 
   saveProgressToStorage();
+  onReaderFileOpened();
 }
 
 // B. 네이티브 데스크톱 전용 로드
-async function openNativePath(filePath, targetOffset = 0, customEncoding = '') {
-  if (!filePath) return;
+// 파일 앞부분 바이트로 인코딩 결정 (BOM > 사용자 지정 기본값 > 자동 감지)
+function chooseEncodingForNewFile(headB64, detected) {
+  let bytes = null;
+  if (headB64) {
+    const bin = atob(headB64);
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const bomEnc = detectBomEncoding(bytes);
+    if (bomEnc) return bomEnc;
+  }
+  const def = state.settings.defaultEncoding || 'utf-8';
+  // 기본값이 '자동 감지(utf-8)'가 아니면 사용자가 고른 인코딩을 그대로 사용
+  if (def !== 'utf-8') return def;
+  if (detected) return detected;
+  if (bytes) return detectEncoding(bytes);
+  return 'utf-8';
+}
+
+// 데스크톱 로컬 경로 열기 (성공 시 true)
+async function openNativePath(filePath, targetOffset = 0, customEncoding = '', silentFail = false) {
+  if (!filePath) return false;
   const lowerPath = filePath.toLowerCase();
   if (lowerPath.endsWith('.zip')) {
     await handleZipExtraction(filePath, true);
-    return;
+    return true;
   }
   if (!lowerPath.endsWith('.txt') && !lowerPath.endsWith('.epub')) {
     showToast('TXT, EPUB, ZIP 파일만 지원합니다.');
-    return;
+    return false;
   }
 
-  let file_name = '';
-  let file_size = 0;
-  let head_b64 = '';
-  let last_modified = Date.now();
-
+  let fileInfo = null;
   try {
     // 다이얼로그 없이 파이썬에서 파일 정보 직접 가져오기
-    const fileInfo = await window.pywebview.api.get_file_info(filePath);
-    if (fileInfo && !fileInfo.error) {
-      file_name = fileInfo.name;
-      file_size = fileInfo.size;
-      head_b64 = fileInfo.head_b64;
-      last_modified = fileInfo.lastModified;
-    } else {
-      showToast('이전 파일을 열 수 없습니다.');
-      return;
-    }
+    fileInfo = await window.pywebview.api.get_file_info(filePath);
   } catch (err) {
     console.error('Failed to get file info from Python API', err);
-    showToast('파일 정보를 가져올 수 없습니다.');
-    return;
   }
+  if (!fileInfo || fileInfo.error) {
+    if (!silentFail) showToast('파일을 열 수 없습니다. 이동·삭제되었는지 확인해 주세요.');
+    return false;
+  }
+
+  const file_name = fileInfo.name;
+  const file_size = fileInfo.size;
+  const last_modified = fileInfo.lastModified || Date.now();
 
   state.finishPromptShown = false;
   state.isCurrentFileDeleted = false;
@@ -1818,25 +1784,11 @@ async function openNativePath(filePath, targetOffset = 0, customEncoding = '') {
 
   if (customEncoding) {
     state.encoding = customEncoding;
-  } else if (head_b64) {
-    const binaryString = atob(head_b64);
-    const len = binaryString.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
-    }
-    const bomEnc = detectBomEncoding(bytes);
-    if (bomEnc && bomEnc.includes('utf-16')) {
-      state.encoding = bomEnc;
-    } else if (state.settings.defaultEncoding) {
-      state.encoding = state.settings.defaultEncoding;
-    } else {
-      state.encoding = detectEncoding(bytes);
-    }
-  } else if (state.settings.defaultEncoding) {
-    state.encoding = state.settings.defaultEncoding;
   } else {
-    state.encoding = 'utf-8';
+    state.encoding = chooseEncodingForNewFile(fileInfo.head_b64, fileInfo.detected_encoding);
+    if (state.encoding !== 'utf-8' && !lowerPath.endsWith('.epub')) {
+      showToast(`인코딩을 ${state.encoding.toUpperCase()}(으)로 자동 감지했습니다.`);
+    }
   }
 
   DOM.encodingSelect.value = state.encoding;
@@ -1848,6 +1800,9 @@ async function openNativePath(filePath, targetOffset = 0, customEncoding = '') {
     state.searchWorker = null;
   }
 
+  closeExplorer();
+  if (isMobileLayout()) setSidebarOpen(false);
+
   await jumpToOffset(targetOffset);
 
   DOM.welcomeScreen.style.display = 'none';
@@ -1855,6 +1810,8 @@ async function openNativePath(filePath, targetOffset = 0, customEncoding = '') {
   DOM.bookmarkFloatBtn.style.display = 'flex';
 
   saveProgressToStorage();
+  onReaderFileOpened();
+  return true;
 }
 
 /**
@@ -1865,75 +1822,23 @@ async function triggerNativeFilePicker() {
   
   try {
     const fileInfo = await window.pywebview.api.open_file_dialog();
-    if (fileInfo && !fileInfo.error) {
-      if (fileInfo.is_zip) {
-        if (fileInfo.extracted_path) {
-          await renderInAppExplorer(fileInfo.extracted_path);
-        }
-        const files = fileInfo.files || [];
-        showToast(`📦 압축 해제 완료 (${files.length}개 파일)`);
-        showZipExtractedModal(fileInfo);
-        return;
+    if (!fileInfo || fileInfo.error) return;
+    if (fileInfo.is_zip) {
+      if (fileInfo.extracted_path) {
+        state.settings.lastExplorerPath = fileInfo.extracted_path;
+        persistSettingsQuiet();
+        if (explorerState.open) await navigateExplorer(fileInfo.extracted_path);
       }
-      state.finishPromptShown = false;
-      state.isCurrentFileDeleted = false;
-
-      state.nativePath = fileInfo.path;
-      state.nativeFileName = fileInfo.name;
-      state.nativeFileSize = fileInfo.size;
-      state.fileKey = generateFileKey(fileInfo.name, fileInfo.size, fileInfo.lastModified);
-      
-      DOM.fileTitleDisplay.textContent = fileInfo.name;
-      DOM.fileTitleDisplay.setAttribute('title', fileInfo.path);
-
-      let offset = state.pendingOffset || 0;
-      let customEnc = state.pendingEncoding || '';
-      state.pendingOffset = 0;
-      state.pendingEncoding = '';
-
-      if (offset === 0 && !customEnc) {
-        const recents = getRecentFilesList();
-        const match = recents.find(r => r.key === state.fileKey || r.nativePath === fileInfo.path || (r.name === fileInfo.name && r.size === fileInfo.size));
-        if (match) {
-          offset = match.offset || 0;
-          customEnc = match.encoding || '';
-        }
-      }
-
-      if (customEnc) {
-        state.encoding = customEnc;
-      } else if (fileInfo.head_b64) {
-        const binaryString = atob(fileInfo.head_b64);
-        const len = binaryString.length;
-        const bytes = new Uint8Array(len);
-        for (let i = 0; i < len; i++) {
-          bytes[i] = binaryString.charCodeAt(i);
-        }
-        const bomEnc = detectBomEncoding(bytes);
-        if (bomEnc && bomEnc.includes('utf-16')) {
-          state.encoding = bomEnc;
-        } else if (state.settings.defaultEncoding) {
-          state.encoding = state.settings.defaultEncoding;
-        } else {
-          state.encoding = detectEncoding(bytes);
-        }
-      } else if (state.settings.defaultEncoding) {
-        state.encoding = state.settings.defaultEncoding;
-      } else {
-        state.encoding = 'utf-8';
-      }
-      DOM.encodingSelect.value = state.encoding;
-
-      await loadBookmarksFromStorage();
-
-      await jumpToOffset(offset);
-
-      DOM.welcomeScreen.style.display = 'none';
-      DOM.readerViewport.style.display = 'flex';
-      DOM.bookmarkFloatBtn.style.display = 'flex';
-
-      saveProgressToStorage();
+      const files = fileInfo.files || [];
+      showToast(`📦 압축 해제 완료 (${files.length}개 파일)`);
+      showZipExtractedModal(fileInfo);
+      return;
     }
+    const offset = state.pendingOffset || 0;
+    const customEnc = state.pendingEncoding || '';
+    state.pendingOffset = 0;
+    state.pendingEncoding = '';
+    await openNativePath(fileInfo.path, offset, customEnc);
   } catch (err) {
     console.error('Failed to run native file picker', err);
     showToast('파일을 열지 못했습니다.');
@@ -1973,6 +1878,8 @@ async function jumpToOffset(offset) {
   } finally {
     setTimeout(() => {
       state.isJumping = false;
+      // 목차·검색·동기화로 이동한 위치도 바로 저장 (스크롤하지 않아도 기록되도록)
+      if (state.fileKey) saveProgressToStorage();
     }, 300);
   }
 }
@@ -2059,6 +1966,7 @@ function applySettingsToUI() {
   if (s.fontFamily === 'sans-serif') fontStack = "'Inter', 'Outfit', system-ui, sans-serif";
   else if (s.fontFamily === 'serif') fontStack = "'Noto Serif KR', 'Lora', Georgia, serif";
   else if (s.fontFamily === 'monospace') fontStack = "'JetBrains Mono', 'Fira Code', monospace";
+  else if ((s.fontFamily || '').startsWith('custom:')) fontStack = "'Noto Serif KR', 'Lora', Georgia, serif";
   
   DOM.readerContainer.style.fontFamily = fontStack;
   DOM.readerContainer.style.fontSize = `${s.fontSize}px`;
@@ -2067,6 +1975,7 @@ function applySettingsToUI() {
   
   DOM.fontSizeVal.textContent = `${s.fontSize}px`;
   DOM.fontFamilySelect.value = s.fontFamily;
+  if (DOM.fontFamilySelect.value !== s.fontFamily) DOM.fontFamilySelect.value = 'serif';
   DOM.lineHeightSelect.value = s.lineHeight;
   if (DOM.paraSpacingSlider) {
     DOM.paraSpacingSlider.value = s.paraSpacing;
@@ -2093,6 +2002,7 @@ function applySettingsToUI() {
 
   state.chunkSize = s.chunkSizeKB * 1024;
   syncNativeReaderFlags();
+  applyV4Settings();
 }
 
 /* ==========================================================================
@@ -2441,6 +2351,7 @@ function initEventListeners() {
 
 // 키보드 단축키
 window.addEventListener('keydown', (e) => {
+  if (explorerState.open) return;
   const hasFile = state.isAndroid ? !!state.androidUri : (state.isNative ? !!state.nativePath : !!state.file);
   if (!hasFile) return;
 
@@ -2512,6 +2423,13 @@ async function initApp() {
     console.error('Explorer init failed', e);
   }
 
+  // 목차 / 자동 스크롤 / 텍스트 정리 / 글꼴 / 분류 / 동기화
+  try {
+    await initV4Features();
+  } catch (e) {
+    console.error('v4 init failed', e);
+  }
+
   // 안드로이드는 네이티브 검색을 쓰므로 웹 워커 불필요
   if (!state.isAndroid) {
     try {
@@ -2557,8 +2475,8 @@ window.addEventListener('pywebviewready', async () => {
       if (config.recent_files.length > 0) {
         const lastFile = config.recent_files[0];
         if (lastFile.nativePath) {
-          showToast('이전 파일을 자동으로 불러옵니다...');
-          await openNativePath(lastFile.nativePath, lastFile.offset, lastFile.encoding);
+          const ok = await openNativePath(lastFile.nativePath, lastFile.offset, lastFile.encoding, true);
+          if (!ok) showToast('이전에 읽던 파일을 찾을 수 없습니다.');
         }
       }
     }
@@ -2668,9 +2586,22 @@ function syncNativeReaderFlags() {
   } catch (e) {}
   try {
     if (window.AndroidBridge.setKeepScreenOn) {
-      window.AndroidBridge.setKeepScreenOn(reading && !!state.settings.keepScreenOn);
+      window.AndroidBridge.setKeepScreenOn(reading && (!!state.settings.keepScreenOn || autoScroll.active));
     }
   } catch (e) {}
+}
+
+function hasLibrarySupport() {
+  if (state.isAndroid) return !!(window.AndroidBridge && window.AndroidBridge.getLibraryIndex);
+  if (state.isNative) return !!(window.pywebview && window.pywebview.api && window.pywebview.api.start_library_scan);
+  return false;
+}
+
+// 경로 비교용 키 (윈도우 경로는 대소문자 구분 없음)
+function fxKey(p) {
+  if (!p) return p;
+  const t = fxTrim(p);
+  return fxSep(t) === '\\' ? t.toLowerCase() : t;
 }
 
 function fxSep(p) {
@@ -2709,10 +2640,10 @@ function fxBasename(p) {
 
 function fxFindRoot(path) {
   if (!path) return null;
-  const p = fxTrim(path);
+  const p = fxKey(path);
   let best = null;
   explorerState.roots.forEach((r) => {
-    const rp = fxTrim(r.path);
+    const rp = fxKey(r.path);
     const sep = fxSep(rp);
     if (p === rp || p.startsWith(rp.endsWith(sep) ? rp : rp + sep)) {
       if (!best || rp.length > fxTrim(best.path).length) best = r;
@@ -2723,8 +2654,8 @@ function fxFindRoot(path) {
 
 function fxIsRoot(path) {
   if (!path) return false;
-  const p = fxTrim(path);
-  return explorerState.roots.some(r => fxTrim(r.path) === p);
+  const p = fxKey(path);
+  return explorerState.roots.some(r => fxKey(r.path) === p);
 }
 
 function fxDate(ms) {
@@ -2807,9 +2738,9 @@ function openExplorer(tab = null, path = undefined) {
   FX.overlay.setAttribute('aria-hidden', 'false');
   if (isMobileLayout()) setSidebarOpen(false);
 
-  if (!libraryState.loaded) loadLibraryIndex();
   updatePermissionBanner();
   switchExplorerTab(tab || state.settings.explorerTab || 'folder');
+  if (!libraryState.loaded) reloadLibraryAndRefresh();
 
   const target = path !== undefined ? path : (explorerState.currentPath || state.settings.lastExplorerPath || null);
   navigateExplorer(target);
@@ -2829,7 +2760,7 @@ function closeExplorer() {
 }
 
 function switchExplorerTab(tab) {
-  if (tab === 'library' && !state.isAndroid) tab = 'folder';
+  if (tab === 'library' && !hasLibrarySupport()) tab = 'folder';
   explorerState.tab = tab;
   FX.tabs.forEach(b => b.classList.toggle('active', b.getAttribute('data-fx-tab') === tab));
   FX.folderView.classList.toggle('active', tab === 'folder');
@@ -2840,8 +2771,8 @@ function switchExplorerTab(tab) {
     persistSettingsQuiet();
   }
   if (tab === 'library') {
-    if (!libraryState.loaded) loadLibraryIndex();
-    renderLibraryList();
+    if (!libraryState.loaded) reloadLibraryAndRefresh();
+    else renderLibraryList();
   }
 }
 
@@ -2895,11 +2826,9 @@ async function navigateExplorer(targetPath = null, isRetry = false) {
       if (l.name === '압축해제 폴더') roots.push({ name: l.name, path: l.path });
     });
     explorerState.roots = roots;
-  } else if (state.isNative && explorerState.roots.length === 0) {
-    try {
-      const drives = await window.pywebview.api.get_system_drives();
-      explorerState.roots = (drives || []).map(d => ({ name: d, path: d }));
-    } catch (e) {}
+  } else if (state.isNative) {
+    await ensureRootsLoaded();
+    if (data.home_path) explorerState.homePath = data.home_path;
   }
 
   // 저장소 루트 위로는 올라가지 않음 (/storage/emulated 등은 열 수 없음)
@@ -2931,22 +2860,22 @@ function renderExplorerChips() {
   const chips = [];
   const push = (name, path, pin) => {
     if (!path) return;
-    const key = fxTrim(path);
+    const key = fxKey(path);
     if (seen.has(key)) return;
     seen.add(key);
     chips.push({ name, path, pin });
   };
 
-  if (state.isAndroid) {
+  if (explorerState.quickLinks.length > 0) {
     explorerState.quickLinks.forEach(l => push(l.name, l.path, false));
   } else {
     explorerState.roots.forEach(r => push(r.name, r.path, false));
   }
   (state.settings.pinnedFolders || []).forEach(p => push(`⭐ ${p.name}`, p.path, true));
 
-  const cur = fxTrim(explorerState.currentPath || '');
+  const cur = fxKey(explorerState.currentPath || '');
   FX.chips.innerHTML = chips.map((c, i) =>
-    `<button class="fx-chip ${c.pin ? 'pin' : ''} ${fxTrim(c.path) === cur ? 'active' : ''}" data-path="${escapeHTML(c.path)}">${escapeHTML(c.name)}</button>`
+    `<button class="fx-chip ${c.pin ? 'pin' : ''} ${fxKey(c.path) === cur ? 'active' : ''}" data-path="${escapeHTML(c.path)}">${escapeHTML(c.name)}</button>`
   ).join('');
 }
 
@@ -2982,8 +2911,8 @@ function renderBreadcrumb() {
 
 function updatePinButton() {
   if (!FX.pinBtn) return;
-  const cur = fxTrim(explorerState.currentPath || '');
-  const pinned = (state.settings.pinnedFolders || []).some(p => fxTrim(p.path) === cur);
+  const cur = fxKey(explorerState.currentPath || '');
+  const pinned = (state.settings.pinnedFolders || []).some(p => fxKey(p.path) === cur);
   FX.pinBtn.textContent = pinned ? '★' : '☆';
   FX.pinBtn.classList.toggle('pinned', pinned);
 }
@@ -2992,7 +2921,7 @@ function togglePinCurrentFolder() {
   const cur = explorerState.currentPath;
   if (!cur) return;
   const list = state.settings.pinnedFolders || [];
-  const idx = list.findIndex(p => fxTrim(p.path) === fxTrim(cur));
+  const idx = list.findIndex(p => fxKey(p.path) === fxKey(cur));
   if (idx >= 0) {
     list.splice(idx, 1);
     showToast('즐겨찾기에서 제거했습니다.');
@@ -3023,7 +2952,7 @@ function renderFolderList() {
     if (q && !it.name.toLowerCase().includes(q)) return;
     const full = fxJoin(explorerState.currentPath, it.name);
     if (it.is_dir) {
-      const cnt = hasIndex ? (libraryState.dirCounts.get(full) || 0) : -1;
+      const cnt = hasIndex ? (libraryState.dirCounts.get(fxKey(full)) || 0) : -1;
       if (textOnly && cnt === 0) { hidden++; return; }
       dirs.push({ ...it, full, cnt });
     } else {
@@ -3045,7 +2974,7 @@ function renderFolderList() {
 
   explorerState.hiddenDirCount = hidden;
   if (FX.folderHint) {
-    if (!hasIndex && state.isAndroid) FX.folderHint.textContent = '전체 스캔 후 사용 가능';
+    if (!hasIndex && hasLibrarySupport()) FX.folderHint.textContent = '전체 스캔 후 사용 가능';
     else if (hidden > 0) FX.folderHint.textContent = `빈 폴더 ${hidden}개 숨김`;
     else FX.folderHint.textContent = '';
   }
@@ -3067,7 +2996,7 @@ function renderFolderList() {
     const meta = `${formatBytes(f.size || 0)} · ${fxDate(f.mtime)}`;
     const right = ext === 'zip'
       ? '<span class="fx-badge zip">압축풀기</span>'
-      : progressBadgeHtml(lookup(f.full, f.name, f.size));
+      : statusBadgeHtml(f.full, f.name, f.size, lookup);
     html += fxRowHtml(rows.length - 1, fxIcon(f.name), f.name, meta, right, 'file');
   });
 
@@ -3102,7 +3031,8 @@ function buildDirCounts(files) {
     let d = f.dir || fxDirname(f.path);
     let guard = 0;
     while (d && guard++ < 40) {
-      m.set(d, (m.get(d) || 0) + 1);
+      const k = fxKey(d);
+      m.set(k, (m.get(k) || 0) + 1);
       if (fxIsRoot(d)) break;
       const parent = fxDirname(d);
       if (!parent || parent === d) break;
@@ -3112,19 +3042,31 @@ function buildDirCounts(files) {
   return m;
 }
 
-function ensureRootsLoaded() {
-  if (explorerState.roots.length > 0 || !state.isAndroid) return;
-  try {
-    explorerState.roots = JSON.parse(window.AndroidBridge.getStorageRoots ? window.AndroidBridge.getStorageRoots() : '[]');
-  } catch (e) {}
+async function ensureRootsLoaded() {
+  if (explorerState.roots.length > 0) return;
+  if (state.isAndroid) {
+    try {
+      explorerState.roots = JSON.parse(window.AndroidBridge.getStorageRoots ? window.AndroidBridge.getStorageRoots() : '[]');
+    } catch (e) {}
+  } else if (state.isNative) {
+    try {
+      const drives = await window.pywebview.api.get_system_drives();
+      explorerState.roots = (drives || []).map(d => ({ name: d.replace(/[\\/]+$/, ''), path: d }));
+    } catch (e) {}
+  }
 }
 
-function loadLibraryIndex() {
+async function loadLibraryIndex() {
   libraryState.loaded = true;
-  if (!state.isAndroid || !window.AndroidBridge || !window.AndroidBridge.getLibraryIndex) return;
-  ensureRootsLoaded();
+  if (!hasLibrarySupport()) return;
+  await ensureRootsLoaded();
   try {
-    const data = JSON.parse(window.AndroidBridge.getLibraryIndex() || '{}');
+    let data = {};
+    if (state.isAndroid) {
+      data = JSON.parse(window.AndroidBridge.getLibraryIndex() || '{}');
+    } else {
+      data = (await window.pywebview.api.get_library_index()) || {};
+    }
     libraryState.files = Array.isArray(data.files) ? data.files : [];
     libraryState.scannedAt = data.scannedAt || 0;
   } catch (e) {
@@ -3134,8 +3076,17 @@ function loadLibraryIndex() {
   libraryState.dirCounts = buildDirCounts(libraryState.files);
 }
 
+// 서재 목록을 읽은 뒤 열려 있는 탐색기 화면을 갱신
+function reloadLibraryAndRefresh() {
+  return loadLibraryIndex().then(() => {
+    if (!explorerState.open) return;
+    if (explorerState.tab === 'library') renderLibraryList();
+    else renderFolderList();
+  });
+}
+
 function startLibraryScan(silent = false) {
-  if (!state.isAndroid || !window.AndroidBridge || !window.AndroidBridge.startLibraryScan) return;
+  if (!hasLibrarySupport()) return;
   updatePermissionBanner();
   if (explorerState.needPermission) {
     if (!silent) showToast('먼저 "권한 허용"으로 모든 파일 접근을 허용해 주세요.');
@@ -3146,13 +3097,20 @@ function startLibraryScan(silent = false) {
   libraryState.found = 0;
   updateLibraryStatus();
   if (explorerState.open && explorerState.tab === 'library' && libraryState.files.length === 0) {
-    FX.libList.innerHTML = '<li class="fx-empty">기기 안의 TXT · EPUB · ZIP 파일을 찾는 중입니다...</li>';
+    FX.libList.innerHTML = `<li class="fx-empty">${state.isNative ? 'PC' : '기기'} 안의 TXT · EPUB · ZIP 파일을 찾는 중입니다...</li>`;
   }
-  window.AndroidBridge.startLibraryScan();
+  if (state.isAndroid) {
+    window.AndroidBridge.startLibraryScan();
+  } else {
+    window.pywebview.api.start_library_scan().catch(() => {
+      libraryState.scanning = false;
+      updateLibraryStatus();
+    });
+  }
 }
 
 function maybeAutoScanLibrary() {
-  if (!state.isAndroid) return;
+  if (!hasLibrarySupport()) return;
   if (libraryState.scanning) return;
   const stale = !libraryState.scannedAt || (Date.now() - libraryState.scannedAt > LIBRARY_AUTO_RESCAN_MS);
   if (stale) startLibraryScan(true);
@@ -3163,9 +3121,9 @@ window.onLibraryScanProgress = function (found, dirs) {
   updateLibraryStatus(dirs);
 };
 
-window.onLibraryScanDone = function (ok) {
+window.onLibraryScanDone = async function (ok) {
   libraryState.scanning = false;
-  if (ok) loadLibraryIndex();
+  if (ok) await loadLibraryIndex();
   updateLibraryStatus();
   if (!explorerState.open) return;
   if (explorerState.tab === 'library') renderLibraryList();
@@ -3187,6 +3145,13 @@ function updateLibraryStatus(dirs) {
 }
 
 function fxShortDir(dir) {
+  if (state.isNative && explorerState.homePath) {
+    const home = fxKey(explorerState.homePath);
+    const d = fxKey(dir);
+    if (d === home) return '홈';
+    if (d.startsWith(home + '\\')) return fxTrim(dir).slice(fxTrim(explorerState.homePath).length + 1);
+    return dir;
+  }
   const root = fxFindRoot(dir);
   if (!root) return dir;
   const rest = fxTrim(dir).slice(fxTrim(root.path).length).replace(/^[\\/]+/, '');
@@ -3199,11 +3164,11 @@ function renderLibraryList() {
 
   if (!libraryState.scannedAt) {
     if (libraryState.scanning) {
-      FX.libList.innerHTML = '<li class="fx-empty">기기 안의 TXT · EPUB · ZIP 파일을 찾는 중입니다...</li>';
+      FX.libList.innerHTML = `<li class="fx-empty">${state.isNative ? 'PC' : '기기'} 안의 TXT · EPUB · ZIP 파일을 찾는 중입니다...</li>`;
     } else if (explorerState.needPermission) {
       FX.libList.innerHTML = '<li class="fx-empty">전체 텍스트 모아보기를 쓰려면<br>위의 <b>권한 허용</b>을 먼저 눌러 주세요.</li>';
     } else {
-      FX.libList.innerHTML = '<li class="fx-empty">기기 전체에서 텍스트 파일을 찾아<br>한 목록으로 보여 드립니다.<br><button id="fx-first-scan-btn">지금 스캔하기</button></li>';
+      FX.libList.innerHTML = `<li class="fx-empty">${state.isNative ? '사용자 폴더와 다른 드라이브' : '기기 전체'}에서 텍스트 파일을 찾아<br>한 목록으로 보여 드립니다.<br><button id="fx-first-scan-btn">지금 스캔하기</button></li>`;
       const btn = document.getElementById('fx-first-scan-btn');
       if (btn) btn.addEventListener('click', () => startLibraryScan(false));
     }
@@ -3220,11 +3185,9 @@ function renderLibraryList() {
     if (q && !f.name.toLowerCase().includes(q) && !(f.dir || '').toLowerCase().includes(q)) return false;
     const ext = fxExt(f.name);
     if (type === 'txt' || type === 'epub' || type === 'zip') return ext === type;
-    if (type === 'reading' || type === 'unread') {
-      if (ext === 'zip') return false;
-      const pct = recentPercent(lookup(f.path, f.name, f.size));
-      return type === 'reading' ? (pct >= 0 && pct < 99) : pct < 0;
-    }
+    const st = ext === 'zip' ? 'zip' : getFileStatus(f.path, f.name, f.size, lookup);
+    if (state.settings.hideDone && st === 'done' && type !== 'done') return false;
+    if (type === 'reading' || type === 'unread' || type === 'later' || type === 'done') return st === type;
     return true;
   });
 
@@ -3268,7 +3231,7 @@ function appendLibraryBatch() {
       : `${formatBytes(f.size || 0)} · ${fxDate(f.mtime)} · ${fxShortDir(f.dir || '')}`;
     const right = fxExt(f.name) === 'zip'
       ? '<span class="fx-badge zip">압축풀기</span>'
-      : progressBadgeHtml(lookup(f.path, f.name, f.size));
+      : statusBadgeHtml(f.path, f.name, f.size, lookup);
     html += fxRowHtml(i, fxIcon(f.name), f.name, meta, right, 'file');
   }
   if (end < rows.length) {
@@ -3280,9 +3243,47 @@ function appendLibraryBatch() {
 
 /* ---------- 초기화 & 이벤트 ---------- */
 
+// 실행 환경(안드로이드/데스크톱/브라우저)에 따라 보이는 메뉴 조정 — 여러 번 호출해도 안전
+function applyExplorerEnvironmentUI() {
+  const lib = hasLibrarySupport();
+  const libTab = document.querySelector('.fx-tab[data-fx-tab="library"]');
+  if (libTab) libTab.style.display = lib ? '' : 'none';
+  ['home-library-btn', 'open-library-btn'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = lib ? '' : 'none';
+  });
+
+  ['volume-page-enable', 'keep-screen-enable'].forEach((id) => {
+    const el = document.getElementById(id);
+    const group = el && el.closest('.settings-group');
+    if (group) group.style.display = state.isAndroid ? '' : 'none';
+  });
+
+  const pickerLabel = state.isNative ? '윈도우 파일 열기 창으로 열기' : '시스템 파일 선택기로 열기';
+  ['file-select-btn', 'home-system-picker'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = pickerLabel;
+  });
+  const homeLibDesc = document.querySelector('#home-library-btn .home-action-desc');
+  if (homeLibDesc) homeLibDesc.textContent = state.isNative ? '내 PC의 모든 TXT·EPUB' : '기기 안 모든 TXT·EPUB';
+  const sideLibDesc = document.querySelector('#open-library-btn small');
+  if (sideLibDesc) sideLibDesc.textContent = state.isNative ? '내 PC의 TXT·EPUB·ZIP' : '기기 안 TXT·EPUB·ZIP';
+
+  const fxPicker = document.getElementById('fx-system-picker-btn');
+  if (fxPicker) fxPicker.textContent = state.isNative ? '윈도우 파일 열기 창 사용' : '시스템 파일 선택기 사용';
+
+  if (hasLibrarySupport() && !libraryState.loaded) loadLibraryIndex();
+}
+
 async function initInAppExplorer() {
+  if (FX.bound) {
+    // 이미 초기화됨 (예: 브라우저 모드로 먼저 뜬 뒤 데스크톱 모드 전환)
+    applyExplorerEnvironmentUI();
+    return;
+  }
   FX.overlay = document.getElementById('fx-overlay');
   if (!FX.overlay) return;
+  FX.bound = true;
   FX.backBtn = document.getElementById('fx-back-btn');
   FX.closeBtn = document.getElementById('fx-close-btn');
   FX.pinBtn = document.getElementById('fx-pin-btn');
@@ -3306,15 +3307,6 @@ async function initInAppExplorer() {
   FX.libList = document.getElementById('fx-lib-list');
   FX.systemPickerBtn = document.getElementById('fx-system-picker-btn');
 
-  // 서재 탭은 안드로이드 전용
-  if (!state.isAndroid) {
-    const libTab = document.querySelector('.fx-tab[data-fx-tab="library"]');
-    if (libTab) libTab.style.display = 'none';
-    const homeLib = document.getElementById('home-library-btn');
-    if (homeLib) homeLib.style.display = 'none';
-    const sideLib = document.getElementById('open-library-btn');
-    if (sideLib) sideLib.style.display = 'none';
-  }
 
   FX.sort.value = state.settings.explorerSort || 'name';
   FX.libSort.value = state.settings.librarySort || 'date';
@@ -3400,24 +3392,42 @@ async function initInAppExplorer() {
     const f = libraryState.rows[parseInt(li.getAttribute('data-i'), 10)];
     if (f) fxOpenFile(f.path, f.name);
   });
-  // 길게 누르면 해당 파일이 있는 폴더로 이동
+  // 길게 누르면(오른쪽 클릭) 분류 메뉴
   FX.libList.addEventListener('contextmenu', (e) => {
     const li = e.target.closest('.fx-row');
     if (!li) return;
     e.preventDefault();
     const f = libraryState.rows[parseInt(li.getAttribute('data-i'), 10)];
     if (!f) return;
-    switchExplorerTab('folder');
-    navigateExplorer(f.dir || fxDirname(f.path));
-    showToast('파일이 있는 폴더로 이동했습니다.');
+    if (fxExt(f.name) === 'zip') {
+      switchExplorerTab('folder');
+      navigateExplorer(f.dir || fxDirname(f.path));
+      return;
+    }
+    openFileSheet(f, true);
   });
   FX.libList.addEventListener('scroll', () => {
     const el = FX.libList;
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 300) appendLibraryBatch();
   });
 
-  // 앱 시작 시 캐시된 서재 목록을 미리 읽어 둠 (폴더 필터용)
-  if (state.isAndroid) loadLibraryIndex();
+  // 환경별 메뉴 정리 + 캐시된 서재 목록 미리 읽기 (폴더 필터용)
+  applyExplorerEnvironmentUI();
+
+  // 데스크톱 단축키: Esc = 닫기, Backspace = 상위 폴더
+  document.addEventListener('keydown', (e) => {
+    if (!explorerState.open) return;
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeExplorer();
+    } else if (e.key === 'Backspace' && !typing && explorerState.tab === 'folder' && explorerState.parentPath) {
+      e.preventDefault();
+      navigateExplorer(explorerState.parentPath);
+    }
+  }, true);
+
 }
 
 // 이전 버전 호환용 별칭
@@ -3431,6 +3441,7 @@ window.openExplorer = openExplorer;
 
 // 권한 설정 화면 등에서 돌아왔을 때
 window.onAndroidResume = function () {
+  try { maybeCheckSyncOnReturn(); } catch (e) {}
   if (!explorerState.open) return;
   const before = explorerState.needPermission;
   updatePermissionBanner();
@@ -3443,6 +3454,15 @@ window.onAndroidResume = function () {
 
 // 하드웨어 뒤로가기: 처리했으면 true, 앱 종료 판단은 네이티브에 맡김
 window.handleAndroidBack = function () {
+  const sheet = document.getElementById('fx-sheet');
+  if (sheet && sheet.classList.contains('show')) {
+    closeFileSheet();
+    return true;
+  }
+  if (autoScroll.active) {
+    stopAutoScroll();
+    return true;
+  }
   const zipOverlay = document.getElementById('zip-modal-overlay');
   if (zipOverlay && zipOverlay.style.display === 'flex') {
     zipOverlay.style.display = 'none';
@@ -3514,4 +3534,1114 @@ function renderHomeScreen(recents = null) {
     const r = rest[parseInt(li.getAttribute('data-i'), 10)];
     if (r) loadRecentFile(r);
   };
+}
+
+/* ==========================================================================
+   11. v4: 목차 / 자동 스크롤 / 텍스트 정리 / 사용자 글꼴 / 서재 분류 / Gist 동기화
+   ========================================================================== */
+
+function v4CurrentFile() {
+  if (state.isAndroid && state.androidUri) return { name: state.androidFileName, size: state.androidFileSize, path: state.androidUri };
+  if (state.isNative && state.nativePath) return { name: state.nativeFileName, size: state.nativeFileSize, path: state.nativePath };
+  if (state.file) return { name: state.file.name, size: state.file.size, path: '' };
+  return null;
+}
+
+function v4FileSize() {
+  const f = v4CurrentFile();
+  return f ? (f.size || 0) : 0;
+}
+
+// 파일이 새로 열릴 때마다 호출 (안드로이드 / 데스크톱 / 브라우저 공통)
+function onReaderFileOpened() {
+  stopAutoScroll();
+  const btn = document.getElementById('autoscroll-btn');
+  if (btn) btn.style.display = '';
+
+  // '나중에 읽기'로 분류한 파일을 열면 분류 해제 (읽는 중으로 전환)
+  const f = v4CurrentFile();
+  if (f && f.path) {
+    const k = fxKey(f.path);
+    if (state.settings.fileStatus && state.settings.fileStatus[k] === 'later') {
+      delete state.settings.fileStatus[k];
+      persistSettingsQuiet();
+    }
+  }
+
+  setTimeout(startTocScan, 300);
+  const banner = document.getElementById('sync-banner');
+  if (banner) banner.classList.remove('show');
+  if (syncActive()) {
+    syncState.checkingKey = syncKeyForCurrent();
+    setTimeout(() => { checkSyncProgress(); }, 800);
+  }
+}
+
+/* ---------------- ① 목차 ---------------- */
+
+const DEFAULT_TOC_PATTERN = String.raw`^[\uFEFF \t　]*(?:(?:제[ \t]*)?\d{1,5}[ \t]*(?:화|장|편|권|부|회|챕터)(?=$|[\s.:·\-–—~\]\)>》〉】」』,(\[<《〈【「『])|[\[<〈《【「『(][ \t]*(?:제[ \t]*)?\d{1,5}[ \t]*(?:화|장|회)?[ \t]*[\]>〉》】」』)]|(?:chapter|chap\.?|ch\.|episode|ep\.)[ \t]*\d{1,5}(?!\d)|#[ \t]*\d{1,5}(?!\d)|(?:프롤로그|에필로그|외전|서장|종장|번외|후기|작가의[ \t]*말|prologue|epilogue)(?=$|[\s.:·\-–—~\]\)>》〉】」』,(\[<《〈【「『0-9]))`;
+
+const tocState = { entries: [], scanning: false, error: '', truncated: false, currentIdx: -1, progress: 0 };
+
+function tocSupported() {
+  if (state.isAndroid) return !!(window.AndroidBridge && window.AndroidBridge.scanToc);
+  if (state.isNative) return !!(window.pywebview && window.pywebview.api && window.pywebview.api.scan_toc);
+  return false;
+}
+
+function startTocScan() {
+  const f = v4CurrentFile();
+  tocState.entries = [];
+  tocState.currentIdx = -1;
+  tocState.error = '';
+  tocState.truncated = false;
+  tocState.progress = 0;
+  if (!f) {
+    tocState.scanning = false;
+    renderTocList();
+    updateCurrentChapter(true);
+    return;
+  }
+  if (!tocSupported()) {
+    tocState.scanning = false;
+    tocState.error = '이 환경에서는 목차를 지원하지 않습니다.';
+    renderTocList();
+    return;
+  }
+  tocState.scanning = true;
+  renderTocList();
+  updateCurrentChapter(true);
+  const pattern = (state.settings.tocPattern || '').trim() || DEFAULT_TOC_PATTERN;
+  try {
+    if (state.isAndroid) {
+      window.AndroidBridge.scanToc(state.androidUri, state.encoding || 'utf-8', pattern);
+    } else {
+      window.pywebview.api.scan_toc(state.nativePath, state.encoding || 'utf-8', pattern);
+    }
+  } catch (e) {
+    tocState.scanning = false;
+    tocState.error = '목차를 만들지 못했습니다.';
+    renderTocList();
+  }
+}
+
+window.onTocProgress = function (pct) {
+  if (!tocState.scanning) return;
+  tocState.progress = pct;
+  const st = document.getElementById('toc-status');
+  if (st) st.textContent = `목차 찾는 중… ${pct}%`;
+};
+
+window.onTocResult = function (entries, truncated) {
+  tocState.scanning = false;
+  const out = [];
+  let last = -Infinity;
+  (entries || []).forEach((e) => {
+    if (typeof e.offset !== 'number' || e.offset - last < 2) return;
+    out.push({ title: String(e.title || '').trim(), offset: e.offset });
+    last = e.offset;
+  });
+  tocState.entries = out;
+  tocState.truncated = !!truncated;
+  tocState.currentIdx = -1;
+  renderTocList();
+  updateCurrentChapter(true);
+};
+
+window.onTocError = function (msg) {
+  tocState.scanning = false;
+  tocState.error = msg || '목차를 만들지 못했습니다.';
+  renderTocList();
+};
+
+function tocIndexForOffset(offset) {
+  const e = tocState.entries;
+  let lo = 0;
+  let hi = e.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (e[mid].offset <= offset + 1) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
+}
+
+function renderTocList() {
+  const list = document.getElementById('toc-list');
+  const st = document.getElementById('toc-status');
+  if (!list || !st) return;
+  const rescan = document.getElementById('toc-rescan-btn');
+  if (rescan) rescan.disabled = tocState.scanning || !v4CurrentFile();
+
+  if (!v4CurrentFile()) {
+    st.textContent = '파일을 열면 목차를 자동으로 만듭니다.';
+    list.innerHTML = '';
+    return;
+  }
+  if (tocState.scanning) {
+    st.textContent = `목차 찾는 중… ${tocState.progress || 0}%`;
+    list.innerHTML = '<li class="toc-empty">파일 전체에서 화·장 제목을 찾고 있습니다.</li>';
+    return;
+  }
+  if (tocState.error) {
+    st.textContent = '목차 없음';
+    list.innerHTML = `<li class="toc-empty">${escapeHTML(tocState.error)}</li>`;
+    return;
+  }
+  const n = tocState.entries.length;
+  st.textContent = n ? `${n}개 항목${tocState.truncated ? ' (앞부분만)' : ''}` : '목차 없음';
+  if (n === 0) {
+    list.innerHTML = '<li class="toc-empty">"1화", "제 3장", "[12]" 같은 제목 줄을 찾지 못했습니다.<br>아래 <b>목차 인식 규칙 직접 지정</b>에서 형식을 입력해 보세요.</li>';
+    return;
+  }
+
+  const q = ((document.getElementById('toc-filter') || {}).value || '').trim().toLowerCase();
+  let numRe = null;
+  if (/^\d+$/.test(q)) numRe = new RegExp(`(^|\\D)0*${q}(\\D|$)`);
+  const size = v4FileSize() || 1;
+  let html = '';
+  let shown = 0;
+  tocState.entries.forEach((e, i) => {
+    if (q) {
+      const t = e.title.toLowerCase();
+      if (numRe ? !numRe.test(t) : !t.includes(q)) return;
+    }
+    shown++;
+    const pct = Math.min(100, (e.offset / size) * 100);
+    html += `<li class="toc-item${i === tocState.currentIdx ? ' current' : ''}" data-i="${i}"><span class="toc-item-title">${escapeHTML(e.title)}</span><span class="toc-item-pct">${pct.toFixed(pct < 10 ? 1 : 0)}%</span></li>`;
+  });
+  list.innerHTML = shown ? html : `<li class="toc-empty">'${escapeHTML(q)}'와 일치하는 항목이 없습니다.</li>`;
+}
+
+function scrollTocToCurrent() {
+  const list = document.getElementById('toc-list');
+  if (!list) return;
+  const cur = list.querySelector('.toc-item.current');
+  if (cur) cur.scrollIntoView({ block: 'center' });
+}
+
+let lastChapterUpdate = 0;
+function updateCurrentChapter(force = false) {
+  const btn = document.getElementById('current-chapter');
+  if (!btn) return;
+  if (!v4CurrentFile() || tocState.entries.length === 0) {
+    btn.style.display = 'none';
+    tocState.currentIdx = -1;
+    return;
+  }
+  const now = Date.now();
+  if (!force && now - lastChapterUpdate < 150) return;
+  lastChapterUpdate = now;
+
+  const idx = tocIndexForOffset(state.currentOffset || 0);
+  if (idx === tocState.currentIdx && !force) return;
+  const list = document.getElementById('toc-list');
+  if (list) {
+    const old = list.querySelector('.toc-item.current');
+    if (old) old.classList.remove('current');
+    const nu = list.querySelector(`.toc-item[data-i="${idx}"]`);
+    if (nu) nu.classList.add('current');
+  }
+  tocState.currentIdx = idx;
+  if (idx < 0) {
+    btn.style.display = 'none';
+    return;
+  }
+  btn.textContent = `${tocState.entries[idx].title}  ·  ${idx + 1}/${tocState.entries.length}`;
+  btn.style.display = '';
+}
+
+function openTocPanel() {
+  setSidebarOpen(true);
+  const tab = document.getElementById('toc-tab');
+  if (tab) tab.click();
+}
+
+function initTocUI() {
+  const list = document.getElementById('toc-list');
+  if (!list) return;
+  list.addEventListener('click', (e) => {
+    const li = e.target.closest('.toc-item');
+    if (!li) return;
+    const entry = tocState.entries[parseInt(li.getAttribute('data-i'), 10)];
+    if (!entry) return;
+    if (isMobileLayout()) setSidebarOpen(false);
+    jumpToOffset(entry.offset);
+  });
+  const filter = document.getElementById('toc-filter');
+  if (filter) filter.addEventListener('input', debounce(renderTocList, 150));
+  const rescan = document.getElementById('toc-rescan-btn');
+  if (rescan) rescan.addEventListener('click', startTocScan);
+  const tab = document.getElementById('toc-tab');
+  if (tab) tab.addEventListener('click', () => {
+    renderTocList();
+    setTimeout(scrollTocToCurrent, 50);
+  });
+  const chap = document.getElementById('current-chapter');
+  if (chap) chap.addEventListener('click', openTocPanel);
+
+  const patInput = document.getElementById('toc-pattern-input');
+  const patApply = document.getElementById('toc-pattern-apply');
+  if (patInput) patInput.value = state.settings.tocPattern || '';
+  if (patApply) patApply.addEventListener('click', () => {
+    const val = patInput.value.trim();
+    if (val) {
+      try {
+        new RegExp(val, 'mi');
+      } catch (err) {
+        showToast('정규식 형식이 올바르지 않습니다.');
+        return;
+      }
+    }
+    state.settings.tocPattern = val;
+    persistSettingsQuiet();
+    showToast(val ? '목차 규칙을 적용했습니다.' : '기본 목차 규칙으로 되돌렸습니다.');
+    startTocScan();
+  });
+
+  // 인코딩을 바꾸면 제목 글자가 달라지므로 다시 찾기
+  DOM.encodingSelect.addEventListener('change', () => {
+    if (v4CurrentFile()) setTimeout(startTocScan, 400);
+  });
+}
+
+/* ---------------- ② 자동 스크롤 ---------------- */
+
+const autoScroll = { active: false, paused: false, raf: 0, last: 0, carry: 0 };
+
+function autoScrollPxPerSec() {
+  const lv = Math.max(1, Math.min(20, state.settings.autoScrollSpeed || 5));
+  return 6 + lv * 7;
+}
+
+function updateAutoScrollUI() {
+  const bar = document.getElementById('autoscroll-bar');
+  const btn = document.getElementById('autoscroll-btn');
+  const tog = document.getElementById('as-toggle');
+  const val = document.getElementById('as-speed-val');
+  if (bar) {
+    bar.classList.toggle('show', autoScroll.active);
+    bar.setAttribute('aria-hidden', autoScroll.active ? 'false' : 'true');
+  }
+  if (btn) btn.classList.toggle('active', autoScroll.active);
+  document.body.classList.toggle('autoscrolling', autoScroll.active);
+  if (tog) {
+    tog.textContent = autoScroll.paused ? '▶' : '⏸';
+    tog.setAttribute('aria-label', autoScroll.paused ? '재생' : '일시정지');
+  }
+  if (val) val.textContent = String(state.settings.autoScrollSpeed || 5);
+}
+
+function autoScrollTick(ts) {
+  if (!autoScroll.active) return;
+  if (!autoScroll.last) autoScroll.last = ts;
+  const dt = Math.min(0.1, (ts - autoScroll.last) / 1000);
+  autoScroll.last = ts;
+  if (!autoScroll.paused) {
+    autoScroll.carry += autoScrollPxPerSec() * dt;
+    const px = Math.floor(autoScroll.carry);
+    if (px >= 1) {
+      const vp = DOM.readerViewport;
+      const before = vp.scrollTop;
+      vp.scrollTop = before + px;
+      autoScroll.carry -= px;
+      // 파일 끝에 도달하면 자동으로 멈춤
+      const lastChunk = state.loadedChunks[state.loadedChunks.length - 1];
+      const atEnd = lastChunk && lastChunk.end >= v4FileSize();
+      if (atEnd && vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 2) {
+        autoScroll.paused = true;
+        updateAutoScrollUI();
+        showToast('마지막까지 읽었습니다.');
+      }
+    }
+  }
+  autoScroll.raf = requestAnimationFrame(autoScrollTick);
+}
+
+function startAutoScroll() {
+  if (!v4CurrentFile()) return;
+  autoScroll.active = true;
+  autoScroll.paused = false;
+  autoScroll.last = 0;
+  autoScroll.carry = 0;
+  cancelAnimationFrame(autoScroll.raf);
+  autoScroll.raf = requestAnimationFrame(autoScrollTick);
+  if (isMobileLayout()) setSidebarOpen(false);
+  updateAutoScrollUI();
+  syncNativeReaderFlags();
+}
+
+function stopAutoScroll() {
+  if (!autoScroll.active) return;
+  autoScroll.active = false;
+  cancelAnimationFrame(autoScroll.raf);
+  updateAutoScrollUI();
+  syncNativeReaderFlags();
+}
+
+function toggleAutoScrollPause() {
+  autoScroll.paused = !autoScroll.paused;
+  autoScroll.last = 0;
+  updateAutoScrollUI();
+}
+
+function changeAutoScrollSpeed(delta) {
+  const cur = state.settings.autoScrollSpeed || 5;
+  state.settings.autoScrollSpeed = Math.max(1, Math.min(20, cur + delta));
+  persistSettingsQuiet();
+  updateAutoScrollUI();
+}
+
+function initAutoScrollUI() {
+  const bind = (id, fn) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+  };
+  bind('autoscroll-btn', () => (autoScroll.active ? stopAutoScroll() : startAutoScroll()));
+  bind('as-toggle', toggleAutoScrollPause);
+  bind('as-slower', () => changeAutoScrollSpeed(-1));
+  bind('as-faster', () => changeAutoScrollSpeed(1));
+  bind('as-close', stopAutoScroll);
+
+  // 자동 스크롤 중 본문을 탭하면 일시정지/재생 (페이지 넘김 대신)
+  DOM.readerViewport.addEventListener('click', (e) => {
+    if (!autoScroll.active) return;
+    if (window.getSelection && window.getSelection().toString()) return;
+    e.stopImmediatePropagation();
+    e.preventDefault();
+    toggleAutoScrollPause();
+  }, true);
+
+  // 볼륨키: 자동 스크롤 중에는 속도 조절
+  const origVolume = window.onVolumeKey;
+  window.onVolumeKey = function (direction) {
+    if (autoScroll.active) {
+      changeAutoScrollSpeed(direction === 'up' ? 1 : -1);
+      showToast(`자동 스크롤 속도 ${state.settings.autoScrollSpeed}`);
+      return;
+    }
+    if (origVolume) origVolume(direction);
+  };
+
+  // 데스크톱: 탐색기/입력 중이 아닐 때 S 키로 켜기/끄기
+  document.addEventListener('keydown', (e) => {
+    if (explorerState.open || !v4CurrentFile()) return;
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.key === 's' || e.key === 'S') {
+      autoScroll.active ? stopAutoScroll() : startAutoScroll();
+    } else if (autoScroll.active && e.key === ' ') {
+      e.preventDefault();
+      toggleAutoScrollPause();
+    }
+  });
+  updateAutoScrollUI();
+}
+
+/* ---------------- ⑤ 텍스트 정리 (표시 전용) ---------------- */
+
+const SENTENCE_END_RE = /[.!?。…~♡♥」』"'”’)\]>》〉】:;다요죠까네군음함됨임]\s*$/;
+const BLOCK_START_RE = /^\s*(?:["“'‘「『\[(<《〈【\-—*#=]|\d{1,5}\s*(?:화|장)|제\s*\d)/;
+
+function transformParagraphs(paras) {
+  const s = state.settings;
+  let out = paras || [];
+
+  if (s.mergeLines) {
+    const merged = [];
+    let cur = null;
+    out.forEach((p) => {
+      const t = p.text || '';
+      if (!t.trim()) {
+        if (cur) { merged.push(cur); cur = null; }
+        merged.push({ text: '', offset: p.offset });
+        return;
+      }
+      if (cur && !SENTENCE_END_RE.test(cur.text) && !BLOCK_START_RE.test(t) && cur.text.length < 2000) {
+        cur = { text: `${cur.text.replace(/\s+$/, '')} ${t.trim()}`, offset: cur.offset };
+      } else {
+        if (cur) merged.push(cur);
+        cur = { text: t, offset: p.offset };
+      }
+    });
+    if (cur) merged.push(cur);
+    out = merged;
+  }
+
+  const mode = s.blankLines || 'keep';
+  if (mode === 'remove') {
+    out = out.filter(p => (p.text || '').trim() !== '');
+  } else if (mode === 'collapse') {
+    const res = [];
+    let prevBlank = false;
+    out.forEach((p) => {
+      const blank = (p.text || '').trim() === '';
+      if (blank && prevBlank) return;
+      res.push(p);
+      prevBlank = blank;
+    });
+    out = res;
+  }
+  return out;
+}
+
+function rerenderCurrentPosition() {
+  if (v4CurrentFile()) jumpToOffset(state.currentOffset || 0);
+}
+
+function initTextCleanupUI() {
+  const blank = document.getElementById('blank-line-select');
+  const indent = document.getElementById('indent-select');
+  const merge = document.getElementById('merge-lines-enable');
+  if (blank) blank.addEventListener('change', () => {
+    state.settings.blankLines = blank.value;
+    persistSettingsQuiet();
+    rerenderCurrentPosition();
+  });
+  if (indent) indent.addEventListener('change', () => {
+    state.settings.indent = parseInt(indent.value, 10) || 0;
+    persistSettingsQuiet();
+    applyV4Settings();
+  });
+  if (merge) merge.addEventListener('change', () => {
+    state.settings.mergeLines = merge.checked;
+    persistSettingsQuiet();
+    rerenderCurrentPosition();
+  });
+}
+
+/* ---------------- ⑧ 사용자 글꼴 ---------------- */
+
+const fontState = { fonts: [], registered: new Map(), loading: new Map() };
+
+function fontsSupported() {
+  if (state.isAndroid) return !!(window.AndroidBridge && window.AndroidBridge.listFonts);
+  if (state.isNative) return !!(window.pywebview && window.pywebview.api && window.pywebview.api.list_fonts);
+  return false;
+}
+
+function customFontFamily(name) {
+  return 'UserFont_' + String(name).replace(/[^A-Za-z0-9가-힣_-]/g, '_');
+}
+
+function fontDisplayName(name) {
+  return String(name).replace(/\.(ttf|otf|woff2?)$/i, '');
+}
+
+async function refreshFontList() {
+  if (!fontsSupported()) {
+    fontState.fonts = [];
+  } else {
+    try {
+      if (state.isAndroid) fontState.fonts = JSON.parse(window.AndroidBridge.listFonts() || '[]');
+      else fontState.fonts = (await window.pywebview.api.list_fonts()) || [];
+    } catch (e) {
+      fontState.fonts = [];
+    }
+  }
+  renderFontUI();
+}
+
+function renderFontUI() {
+  const sel = DOM.fontFamilySelect;
+  const manage = document.getElementById('font-manage');
+  if (manage) manage.style.display = fontsSupported() ? '' : 'none';
+  if (sel) {
+    Array.from(sel.querySelectorAll('option[data-custom]')).forEach(o => o.remove());
+    fontState.fonts.forEach((f) => {
+      const o = document.createElement('option');
+      o.value = `custom:${f.name}`;
+      o.textContent = `📁 ${fontDisplayName(f.name)}`;
+      o.setAttribute('data-custom', '1');
+      sel.appendChild(o);
+    });
+    const cur = state.settings.fontFamily || 'serif';
+    if (cur.startsWith('custom:') && !fontState.fonts.some(f => `custom:${f.name}` === cur)) {
+      state.settings.fontFamily = 'serif';
+    }
+    sel.value = state.settings.fontFamily || 'serif';
+  }
+  const list = document.getElementById('font-list');
+  if (list) {
+    list.innerHTML = fontState.fonts.map((f, i) =>
+      `<li><span title="${escapeHTML(f.name)}">${escapeHTML(fontDisplayName(f.name))}</span><button data-del="${i}" title="삭제" aria-label="글꼴 삭제">🗑</button></li>`
+    ).join('');
+  }
+}
+
+async function ensureCustomFontLoaded(name) {
+  if (fontState.registered.has(name)) return fontState.registered.get(name);
+  if (fontState.loading.has(name)) return fontState.loading.get(name);
+  const family = customFontFamily(name);
+  const p = (async () => {
+    let face = null;
+    if (state.isAndroid) {
+      const f = fontState.fonts.find(x => x.name === name);
+      if (!f || !f.url) throw new Error('글꼴을 찾을 수 없습니다.');
+      face = new FontFace(family, `url("${f.url}")`);
+    } else if (state.isNative) {
+      const r = await window.pywebview.api.load_font(name);
+      if (!r || r.error) throw new Error((r && r.error) || '글꼴을 읽을 수 없습니다.');
+      const bin = atob(r.b64);
+      const buf = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+      face = new FontFace(family, buf.buffer);
+    } else {
+      throw new Error('지원하지 않는 환경입니다.');
+    }
+    await face.load();
+    document.fonts.add(face);
+    fontState.registered.set(name, family);
+    return family;
+  })();
+  fontState.loading.set(name, p);
+  try {
+    return await p;
+  } finally {
+    fontState.loading.delete(name);
+  }
+}
+
+// applySettingsToUI 에서 호출: 사용자 글꼴이면 불러와서 적용
+function applyCustomFontIfNeeded() {
+  const ff = state.settings.fontFamily || '';
+  if (!ff.startsWith('custom:')) return;
+  const name = ff.slice(7);
+  const fallback = "'Noto Serif KR', 'Lora', Georgia, serif";
+  const fam = fontState.registered.get(name);
+  if (fam) {
+    DOM.readerContainer.style.fontFamily = `'${fam}', ${fallback}`;
+    return;
+  }
+  DOM.readerContainer.style.fontFamily = fallback;
+  ensureCustomFontLoaded(name).then((family) => {
+    if (state.settings.fontFamily === ff) DOM.readerContainer.style.fontFamily = `'${family}', ${fallback}`;
+  }).catch((e) => {
+    showToast(`글꼴을 불러오지 못했습니다: ${e.message || e}`);
+  });
+}
+
+async function addFontFile() {
+  if (state.isAndroid) {
+    window.AndroidBridge.importFont();
+    return;
+  }
+  if (state.isNative) {
+    try {
+      const r = await window.pywebview.api.import_font();
+      if (!r) return;
+      if (r.error) { showToast(r.error); return; }
+      await onFontAdded(r.name);
+    } catch (e) {
+      showToast('글꼴을 추가하지 못했습니다.');
+    }
+  }
+}
+
+async function onFontAdded(name) {
+  await refreshFontList();
+  state.settings.fontFamily = `custom:${name}`;
+  saveSettingsToStorage();
+  showToast(`'${fontDisplayName(name)}' 글꼴을 추가했습니다.`);
+}
+
+window.onFontImported = function (obj) {
+  if (obj && obj.name) onFontAdded(obj.name);
+};
+window.onFontImportError = function (msg) {
+  showToast(msg || '글꼴을 추가하지 못했습니다.');
+};
+
+function initFontUI() {
+  const add = document.getElementById('font-add-btn');
+  if (add) add.addEventListener('click', addFontFile);
+  const list = document.getElementById('font-list');
+  if (list) list.addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-del]');
+    if (!b) return;
+    const f = fontState.fonts[parseInt(b.getAttribute('data-del'), 10)];
+    if (!f) return;
+    if (!confirm(`'${fontDisplayName(f.name)}' 글꼴을 삭제할까요?`)) return;
+    try {
+      if (state.isAndroid) window.AndroidBridge.deleteFont(f.name);
+      else if (state.isNative) await window.pywebview.api.delete_font(f.name);
+    } catch (err) {}
+    fontState.registered.delete(f.name);
+    if (state.settings.fontFamily === `custom:${f.name}`) {
+      state.settings.fontFamily = 'serif';
+      saveSettingsToStorage();
+    }
+    await refreshFontList();
+  });
+}
+
+/* ---------------- ⑪ 서재 분류 ---------------- */
+
+function getFileStatus(path, name, size, lookup) {
+  const manual = path && state.settings.fileStatus ? state.settings.fileStatus[fxKey(path)] : null;
+  if (manual) return manual;
+  const pct = recentPercent((lookup || buildRecentLookup())(path, name, size));
+  if (pct >= 99) return 'done';
+  if (pct >= 0) return 'reading';
+  return 'unread';
+}
+
+function setFileStatus(path, status) {
+  if (!path) return;
+  if (!state.settings.fileStatus) state.settings.fileStatus = {};
+  const k = fxKey(path);
+  if (status) state.settings.fileStatus[k] = status;
+  else delete state.settings.fileStatus[k];
+  persistSettingsQuiet();
+}
+
+function statusBadgeHtml(path, name, size, lookup) {
+  const st = getFileStatus(path, name, size, lookup);
+  if (st === 'done') return '<span class="fx-badge done">완독</span>';
+  if (st === 'later') return '<span class="fx-badge later">나중에</span>';
+  if (st === 'reading') return progressBadgeHtml(lookup(path, name, size));
+  return '';
+}
+
+const fxSheet = { target: null, fromLibrary: false };
+
+function openFileSheet(file, fromLibrary) {
+  const sheet = document.getElementById('fx-sheet');
+  if (!sheet || !file) return;
+  fxSheet.target = file;
+  fxSheet.fromLibrary = fromLibrary;
+  document.getElementById('fx-sheet-title').textContent = file.name;
+  const st = getFileStatus(file.path, file.name, file.size, buildRecentLookup());
+  sheet.querySelector('[data-act="later"]').style.display = st === 'later' ? 'none' : '';
+  sheet.querySelector('[data-act="done"]').style.display = st === 'done' ? 'none' : '';
+  sheet.querySelector('[data-act="clear"]').style.display = (state.settings.fileStatus || {})[fxKey(file.path)] ? '' : 'none';
+  sheet.querySelector('[data-act="folder"]').style.display = fromLibrary ? '' : 'none';
+  sheet.classList.add('show');
+  sheet.setAttribute('aria-hidden', 'false');
+}
+
+function closeFileSheet() {
+  const sheet = document.getElementById('fx-sheet');
+  if (sheet) {
+    sheet.classList.remove('show');
+    sheet.setAttribute('aria-hidden', 'true');
+  }
+  fxSheet.target = null;
+}
+
+function refreshExplorerLists() {
+  if (!explorerState.open) return;
+  if (explorerState.tab === 'library') renderLibraryList();
+  else renderFolderList();
+}
+
+function initClassificationUI() {
+  const sheet = document.getElementById('fx-sheet');
+  if (sheet) sheet.addEventListener('click', (e) => {
+    if (e.target === sheet) { closeFileSheet(); return; }
+    const b = e.target.closest('.fx-sheet-btn');
+    if (!b) return;
+    const f = fxSheet.target;
+    const act = b.getAttribute('data-act');
+    closeFileSheet();
+    if (!f || act === 'cancel') return;
+    if (act === 'open') fxOpenFile(f.path, f.name);
+    else if (act === 'later') { setFileStatus(f.path, 'later'); showToast('나중에 읽기로 분류했습니다.'); refreshExplorerLists(); }
+    else if (act === 'done') { setFileStatus(f.path, 'done'); showToast('완독으로 표시했습니다.'); refreshExplorerLists(); }
+    else if (act === 'clear') { setFileStatus(f.path, null); showToast('분류를 해제했습니다.'); refreshExplorerLists(); }
+    else if (act === 'folder') {
+      switchExplorerTab('folder');
+      navigateExplorer(f.dir || fxDirname(f.path));
+    }
+  });
+
+  // 폴더 보기에서도 파일을 길게 누르면 분류 메뉴
+  if (FX.list) FX.list.addEventListener('contextmenu', (e) => {
+    const li = e.target.closest('.fx-row.file');
+    if (!li) return;
+    e.preventDefault();
+    const row = explorerState.rows[parseInt(li.getAttribute('data-i'), 10)];
+    if (!row || fxExt(row.name) === 'zip') return;
+    const item = explorerState.rawItems.find(it => it.name === row.name) || {};
+    openFileSheet({ path: row.path, name: row.name, size: item.size || 0 }, false);
+  });
+
+  const hideDone = document.getElementById('fx-hide-done');
+  if (hideDone) {
+    hideDone.checked = !!state.settings.hideDone;
+    hideDone.addEventListener('change', () => {
+      state.settings.hideDone = hideDone.checked;
+      persistSettingsQuiet();
+      renderLibraryList();
+    });
+  }
+}
+
+/* ---------------- ⑫ Gist 동기화 ---------------- */
+
+const GIST_FILE = 'large-text-viewer-progress.json';
+const GIST_DESC = 'Large Text Viewer 읽기 진행도 (자동 관리)';
+const SYNC_MIN_INTERVAL = 20000;
+const syncState = { lastUpload: 0, timer: null, busy: false, lastInfo: '', checkingKey: '', lastCheck: 0, dismissed: {}, uploaded: {} };
+
+function fxTime(ms) {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function syncKeyForCurrent() {
+  const f = v4CurrentFile();
+  if (!f || !f.name) return '';
+  return `${f.name}|${f.size}`;
+}
+
+function deviceLabel() {
+  return state.isAndroid ? '휴대폰' : (state.isNative ? 'PC' : '브라우저');
+}
+
+function setSyncStatus(text) {
+  syncState.lastInfo = text;
+  const el = document.getElementById('sync-status');
+  if (el) el.textContent = text;
+}
+
+async function gistApi(method, path, body) {
+  const token = (state.settings.syncGistToken || '').trim();
+  if (!token) throw new Error('토큰이 없습니다');
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28'
+  };
+  if (body) headers['Content-Type'] = 'application/json';
+  const res = await fetch(`https://api.github.com${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store' });
+  if (res.status === 401 || res.status === 403) throw new Error('토큰이 올바르지 않거나 gist 권한이 없습니다');
+  if (!res.ok) {
+    const err = new Error(`GitHub 오류 ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+async function gistEnsureId() {
+  if (state.settings.syncGistId) return state.settings.syncGistId;
+  const list = await gistApi('GET', '/gists?per_page=100');
+  const found = (list || []).find(g => g.files && g.files[GIST_FILE]);
+  let id;
+  if (found) {
+    id = found.id;
+  } else {
+    const created = await gistApi('POST', '/gists', { description: GIST_DESC, public: false, files: { [GIST_FILE]: { content: '{}' } } });
+    id = created.id;
+  }
+  state.settings.syncGistId = id;
+  persistSettingsQuiet();
+  return id;
+}
+
+async function gistReadAll(retry = true) {
+  const id = await gistEnsureId();
+  let g;
+  try {
+    g = await gistApi('GET', `/gists/${id}`);
+  } catch (e) {
+    if (e.status === 404 && retry) {
+      state.settings.syncGistId = '';
+      return gistReadAll(false);
+    }
+    throw e;
+  }
+  const f = g.files && g.files[GIST_FILE];
+  if (!f) return {};
+  let content = f.content;
+  if (f.truncated && f.raw_url) content = await (await fetch(f.raw_url, { cache: 'no-store' })).text();
+  try {
+    return JSON.parse(content || '{}') || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+async function gistWriteEntry(key, entry) {
+  const all = await gistReadAll();
+  const prev = all[key];
+  if (prev && prev.timestamp > entry.timestamp) return all;
+  all[key] = entry;
+  // 최근 300개 파일만 유지
+  const keys = Object.keys(all);
+  if (keys.length > 300) {
+    keys.sort((a, b) => (all[b].timestamp || 0) - (all[a].timestamp || 0)).slice(300).forEach(k => delete all[k]);
+  }
+  await gistApi('PATCH', `/gists/${state.settings.syncGistId}`, { files: { [GIST_FILE]: { content: JSON.stringify(all) } } });
+  return all;
+}
+
+function syncActive() {
+  const s = state.settings;
+  if (!s.syncEnable) return false;
+  if ((s.syncProvider || 'gist') === 'gist') return !!(s.syncGistToken || '').trim();
+  return !!s.syncServerUrl;
+}
+
+function currentRecentRecord() {
+  return getRecentFilesList().find(r => r && r.key === state.fileKey) || null;
+}
+
+function currentSyncEntry() {
+  const f = v4CurrentFile();
+  if (!f) return null;
+  const rec = currentRecentRecord();
+  const readAt = rec && rec.readAt ? rec.readAt : 0;
+  if (!readAt) return null; // 아직 읽은 적 없음 (열기만 함) → 올리지 않음
+  const offset = rec && typeof rec.offset === 'number' ? rec.offset : (state.currentOffset || 0);
+  return {
+    name: f.name,
+    size: f.size,
+    offset,
+    percent: f.size ? Math.round((offset / f.size) * 1000) / 10 : 0,
+    encoding: state.encoding || '',
+    device: deviceLabel(),
+    timestamp: readAt
+  };
+}
+
+// 진행도 업로드 (Gist 는 20초에 한 번으로 제한)
+async function syncUploadProgress(force = false) {
+  if (!syncActive()) return;
+  const key = syncKeyForCurrent();
+  if (!key) return;
+  const s = state.settings;
+
+  // 파일을 연 직후 다른 기기 위치를 확인하는 동안에는 올리지 않음 (최신 기록 덮어쓰기 방지)
+  if (syncState.checkingKey === key) return;
+
+  if ((s.syncProvider || 'gist') === 'server') {
+    const entry = currentSyncEntry();
+    if (!entry) return;
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (s.syncApiKey) headers.Authorization = `Bearer ${s.syncApiKey}`;
+      await fetch(s.syncServerUrl, { method: 'POST', headers, body: JSON.stringify({ fileKey: key, fileName: entry.name, fileSize: entry.size, offset: entry.offset, timestamp: entry.timestamp }) });
+    } catch (e) {
+      console.warn('Failed to upload sync progress', e);
+    }
+    return;
+  }
+
+  const wait = SYNC_MIN_INTERVAL - (Date.now() - syncState.lastUpload);
+  if (!force && wait > 0) {
+    if (!syncState.timer) syncState.timer = setTimeout(() => { syncState.timer = null; syncUploadProgress(true); }, wait);
+    return;
+  }
+  if (syncState.busy) return;
+  syncState.busy = true;
+  syncState.lastUpload = Date.now();
+  try {
+    const entry = currentSyncEntry();
+    const curKey = syncKeyForCurrent();
+    if (entry && curKey && entry.timestamp > (syncState.uploaded[curKey] || 0)) {
+      const all = await gistWriteEntry(curKey, entry);
+      syncState.uploaded[curKey] = entry.timestamp;
+      const mine = all[curKey];
+      setSyncStatus(mine && mine.timestamp > entry.timestamp
+        ? `다른 기기 기록이 더 최신 · ${fxTime(Date.now())}`
+        : `올림 ${entry.percent}% · ${fxTime(Date.now())}`);
+    }
+  } catch (e) {
+    setSyncStatus(`동기화 실패: ${e.message}`);
+  } finally {
+    syncState.busy = false;
+  }
+}
+
+// 다른 기기에서 더 최근에 읽은 위치가 있으면 이동 제안
+async function checkSyncProgress() {
+  if (!syncActive()) return;
+  const key = syncKeyForCurrent();
+  if (!key) return;
+  const s = state.settings;
+  syncState.lastCheck = Date.now();
+  syncState.checkingKey = key;
+  let remote = null;
+  try {
+    if ((s.syncProvider || 'gist') === 'server') {
+      const headers = {};
+      if (s.syncApiKey) headers.Authorization = `Bearer ${s.syncApiKey}`;
+      const url = new URL(s.syncServerUrl);
+      url.searchParams.append('fileKey', key);
+      const res = await fetch(url.toString(), { headers });
+      if (res.ok) remote = await res.json();
+    } else {
+      const all = await gistReadAll();
+      remote = all[key] || null;
+      setSyncStatus(`확인 ${fxTime(Date.now())} · ${Object.keys(all).length}개 파일`);
+    }
+  } catch (e) {
+    setSyncStatus(`동기화 실패: ${e.message}`);
+    return;
+  } finally {
+    if (syncState.checkingKey === key) syncState.checkingKey = '';
+  }
+  if (!remote || remote.offset === undefined) return;
+  if (syncKeyForCurrent() !== key) return; // 그 사이 다른 파일을 연 경우
+
+  const remoteOffset = parseInt(remote.offset, 10) || 0;
+  const remoteTime = remote.timestamp || 0;
+  const rec = currentRecentRecord();
+  const localTime = rec && rec.readAt ? rec.readAt : 0;
+  if (Math.abs(remoteOffset - (state.currentOffset || 0)) <= 200) return;
+  if (remoteTime <= localTime) return;
+  if (syncState.dismissed[key] === remoteTime) return;
+
+  showSyncBanner(key, remote, remoteOffset, remoteTime);
+}
+
+function showSyncBanner(key, remote, remoteOffset, remoteTime) {
+  let banner = document.getElementById('sync-banner');
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = 'sync-banner';
+    banner.className = 'sync-banner';
+    document.body.appendChild(banner);
+  }
+  const f = v4CurrentFile();
+  const pct = f && f.size ? ((remoteOffset / f.size) * 100).toFixed(1) : '?';
+  const who = remote.device && remote.device !== deviceLabel() ? remote.device : '다른 기기';
+  const icon = who === '휴대폰' ? '📱' : (who === 'PC' ? '💻' : '🔄');
+  let chap = '';
+  if (tocState.entries.length) {
+    const i = tocIndexForOffset(remoteOffset);
+    if (i >= 0) chap = ` (${tocState.entries[i].title})`;
+  }
+  banner.innerHTML = `<div class="sync-banner-text">${icon} <b>${escapeHTML(who)}</b>에서 <b>${pct}%</b>${escapeHTML(chap)}까지 읽었어요 · ${fxRelTime(remoteTime)}</div>
+    <div class="sync-banner-actions"><button class="sync-go">이동</button><button class="sync-no">무시</button></div>`;
+  banner.classList.add('show');
+  clearTimeout(banner._t);
+  banner._t = setTimeout(() => banner.classList.remove('show'), 20000);
+  banner.querySelector('.sync-go').onclick = async () => {
+    banner.classList.remove('show');
+    if (syncKeyForCurrent() !== key) return;
+    await jumpToOffset(remoteOffset);
+    showToast('동기화된 위치로 이동했습니다.');
+  };
+  banner.querySelector('.sync-no').onclick = () => {
+    syncState.dismissed[key] = remoteTime;
+    banner.classList.remove('show');
+  };
+}
+
+// 앱으로 돌아왔을 때(폰 복귀 / PC 창 활성화) 다른 기기 진행도 다시 확인
+function maybeCheckSyncOnReturn() {
+  if (!syncActive() || !v4CurrentFile()) return;
+  if (Date.now() - syncState.lastCheck < 15000) return;
+  checkSyncProgress();
+}
+
+function applySyncUI() {
+  const s = state.settings;
+  const provider = document.getElementById('sync-provider');
+  const gistFields = document.getElementById('sync-gist-fields');
+  const serverFields = document.getElementById('sync-server-fields');
+  const token = document.getElementById('sync-gist-token');
+  const p = s.syncProvider || 'gist';
+  if (provider) provider.value = p;
+  if (gistFields) gistFields.style.display = p === 'gist' ? 'flex' : 'none';
+  if (serverFields) serverFields.style.display = p === 'server' ? 'flex' : 'none';
+  if (token && document.activeElement !== token) token.value = s.syncGistToken || '';
+  if (syncState.lastInfo) setSyncStatus(syncState.lastInfo);
+}
+
+function initSyncUI() {
+  const provider = document.getElementById('sync-provider');
+  const token = document.getElementById('sync-gist-token');
+  const now = document.getElementById('sync-now-btn');
+  if (provider) provider.addEventListener('change', () => {
+    state.settings.syncProvider = provider.value;
+    persistSettingsQuiet();
+    applySyncUI();
+  });
+  if (token) token.addEventListener('change', () => {
+    const v = token.value.trim();
+    if (v !== (state.settings.syncGistToken || '')) {
+      state.settings.syncGistToken = v;
+      state.settings.syncGistId = '';
+      persistSettingsQuiet();
+      setSyncStatus('');
+    }
+  });
+  if (now) now.addEventListener('click', async () => {
+    if (!state.settings.syncEnable) { showToast('먼저 동기화를 켜 주세요.'); return; }
+    if (!(state.settings.syncGistToken || '').trim()) { showToast('GitHub 토큰을 입력해 주세요.'); return; }
+    setSyncStatus('동기화 중…');
+    try {
+      if (v4CurrentFile()) {
+        syncState.lastUpload = 0;
+        syncState.dismissed = {};
+        await checkSyncProgress();
+        await syncUploadProgress(true);
+      } else {
+        const all = await gistReadAll();
+        setSyncStatus(`연결됨 · ${Object.keys(all).length}개 파일`);
+      }
+      showToast('동기화했습니다.');
+    } catch (e) {
+      setSyncStatus(`동기화 실패: ${e.message}`);
+    }
+  });
+
+  // 앱이 백그라운드로 갈 때 마지막 위치 바로 업로드
+  const flush = async () => {
+    if (!syncActive() || !v4CurrentFile()) return;
+    try { await saveProgressToStorage(); } catch (e) {}
+    syncUploadProgress(true);
+  };
+  window.onAndroidPause = flush;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flush();
+    else maybeCheckSyncOnReturn();
+  });
+  window.addEventListener('focus', maybeCheckSyncOnReturn);
+  window.addEventListener('blur', flush);
+}
+
+/* ---------------- 설정 적용 / 초기화 ---------------- */
+
+function applyV4Settings() {
+  const s = state.settings;
+  if (DOM.readerContainer) DOM.readerContainer.style.setProperty('--reader-indent', `${s.indent || 0}em`);
+  const blank = document.getElementById('blank-line-select');
+  if (blank) blank.value = s.blankLines || 'keep';
+  const indent = document.getElementById('indent-select');
+  if (indent) indent.value = String(s.indent || 0);
+  const merge = document.getElementById('merge-lines-enable');
+  if (merge) merge.checked = !!s.mergeLines;
+  const hideDone = document.getElementById('fx-hide-done');
+  if (hideDone) hideDone.checked = !!s.hideDone;
+  if (DOM.fontFamilySelect && (s.fontFamily || '').startsWith('custom:')) {
+    if (Array.from(DOM.fontFamilySelect.options).some(o => o.value === s.fontFamily)) DOM.fontFamilySelect.value = s.fontFamily;
+  }
+  applyCustomFontIfNeeded();
+  applySyncUI();
+  updateAutoScrollUI();
+}
+
+let v4Bound = false;
+async function initV4Features() {
+  if (!v4Bound) {
+    v4Bound = true;
+    initTocUI();
+    initAutoScrollUI();
+    initTextCleanupUI();
+    initFontUI();
+    initClassificationUI();
+    initSyncUI();
+  }
+  await refreshFontList();
+  applyV4Settings();
 }

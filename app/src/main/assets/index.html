@@ -26,6 +26,7 @@
       <!-- 탭 목록 메뉴 -->
       <nav class="sidebar-tabs" aria-label="사이드바 메뉴">
         <button class="tab-btn active" id="files-tab">파일</button>
+        <button class="tab-btn" id="toc-tab">목차</button>
         <button class="tab-btn" id="search-tab">검색</button>
         <button class="tab-btn" id="bookmarks-tab">북마크</button>
         <button class="tab-btn" id="settings-tab">설정</button>
@@ -49,6 +50,21 @@
         </section>
 
         <!-- 검색 탭 패널 -->
+        <section class="tab-panel" id="toc-panel" aria-label="목차">
+          <div class="toc-status-row">
+            <span id="toc-status" class="toc-status">파일을 열면 목차를 자동으로 만듭니다.</span>
+            <button class="toc-small-btn" id="toc-rescan-btn">다시 찾기</button>
+          </div>
+          <input type="search" class="search-input toc-filter" id="toc-filter" placeholder="화 번호나 제목으로 찾기" aria-label="목차에서 찾기">
+          <ul class="toc-list" id="toc-list"></ul>
+          <details class="toc-advanced">
+            <summary>목차 인식 규칙 직접 지정</summary>
+            <p class="toc-help">"1화", "제 3장", "[12]", "Chapter 5", "프롤로그" 같은 줄을 자동으로 찾습니다. 다른 형식이면 정규식을 입력하세요. (예: <code>^\d+\.\s</code>)</p>
+            <input type="text" class="settings-control" id="toc-pattern-input" placeholder="비워 두면 기본 규칙 사용" spellcheck="false">
+            <button class="toc-small-btn" id="toc-pattern-apply">적용</button>
+          </details>
+        </section>
+
         <section class="tab-panel" id="search-panel" aria-label="텍스트 검색">
           <div class="search-input-wrapper">
             <input type="text" class="search-input" id="search-input" placeholder="검색어를 입력하세요..." aria-label="검색어 입력">
@@ -111,6 +127,10 @@
               <option value="sans-serif">고딕체 (Inter, Outfit)</option>
               <option value="monospace">코딩 글꼴 (JetBrains Mono)</option>
             </select>
+            <div class="font-manage" id="font-manage">
+              <button class="toc-small-btn" id="font-add-btn">＋ 글꼴 파일 추가 (TTF·OTF)</button>
+              <ul class="font-list" id="font-list"></ul>
+            </div>
           </div>
 
           <!-- 글자 크기 변경 -->
@@ -141,6 +161,34 @@
               <input type="range" id="para-spacing-slider" min="0.0" max="4.0" step="0.1" value="1.5" style="flex:1; -webkit-appearance:none; appearance:none; height:4px; border-radius:2px; background:var(--panel-border); outline:none; cursor:pointer;" aria-label="문단 간격 조절">
               <span id="para-spacing-val" style="font-size:0.85rem; font-weight:600; min-width:45px; text-align:right;">1.5em</span>
             </div>
+          </div>
+
+          <!-- 텍스트 정리 (화면 표시에만 적용, 원본 파일은 그대로) -->
+          <div class="settings-group">
+            <label class="settings-label" for="blank-line-select">빈 줄 정리</label>
+            <select class="settings-control" id="blank-line-select">
+              <option value="keep">그대로 두기</option>
+              <option value="collapse">여러 빈 줄을 한 줄로</option>
+              <option value="remove">빈 줄 모두 없애기</option>
+            </select>
+          </div>
+          <div class="settings-group">
+            <label class="settings-label" for="indent-select">문단 들여쓰기</label>
+            <select class="settings-control" id="indent-select">
+              <option value="0">없음</option>
+              <option value="1">1글자</option>
+              <option value="2">2글자</option>
+            </select>
+          </div>
+          <div class="settings-group">
+            <span class="settings-label" style="display:flex; justify-content:space-between; align-items:center;">
+              <span>중간에 끊긴 줄 이어 붙이기</span>
+              <label class="switch-toggle" style="position:relative; display:inline-block; width:44px; height:22px; cursor:pointer;">
+                <input type="checkbox" id="merge-lines-enable" style="opacity:0; width:0; height:0;">
+                <span class="slider-round" style="position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0; background-color:#ccc; transition:.4s; border-radius:34px;"></span>
+              </label>
+            </span>
+            <span class="settings-hint">문장이 끝나지 않았는데 줄이 바뀐 파일을 한 문단으로 합쳐 보여줍니다.</span>
           </div>
 
           <!-- 인코딩 형식 강제 선택 -->
@@ -215,12 +263,33 @@
               </label>
             </span>
             <div id="sync-form-container" style="display:none; flex-direction:column; gap:8px; margin-top:10px;">
-              <label class="settings-label" style="font-size:0.75rem;" for="sync-server-url">동기화 서버 URL</label>
-              <input type="url" class="settings-control" id="sync-server-url" placeholder="https://api.example.com/sync" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
-              <label class="settings-label" style="font-size:0.75rem;" for="sync-api-key">식별 토큰 / 패스워드</label>
-              <input type="password" class="settings-control" id="sync-api-key" placeholder="개인 보안 키 입력" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
-              <div style="font-size:0.7rem; color:var(--text-muted); line-height:1.4; margin-top:4px;">
-                ※ 기기 간 동일한 텍스트 파일(파일명+크기 매칭)을 열면, 마지막으로 읽던 위치를 실시간 병합/동기화합니다.
+              <label class="settings-label" style="font-size:0.75rem;" for="sync-provider">동기화 방식</label>
+              <select class="settings-control" id="sync-provider" style="font-size:0.8rem; padding:8px;">
+                <option value="gist">GitHub Gist (추천 · 서버 불필요)</option>
+                <option value="server">직접 운영하는 서버</option>
+              </select>
+
+              <div id="sync-gist-fields" style="display:flex; flex-direction:column; gap:8px;">
+                <label class="settings-label" style="font-size:0.75rem;" for="sync-gist-token">GitHub 토큰 (gist 권한)</label>
+                <input type="password" class="settings-control" id="sync-gist-token" placeholder="ghp_... 또는 github_pat_..." autocomplete="off" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+                <div class="settings-hint">
+                  GitHub → Settings → Developer settings → Personal access tokens → Tokens (classic) 에서 <b>gist</b> 권한만 체크해 만든 토큰을 폰과 PC에 똑같이 입력하세요. 읽은 위치는 비공개 Gist 하나에 저장됩니다.
+                </div>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <button class="toc-small-btn" id="sync-now-btn">지금 동기화</button>
+                  <span class="settings-hint" id="sync-status" style="margin:0;"></span>
+                </div>
+              </div>
+
+              <div id="sync-server-fields" style="display:none; flex-direction:column; gap:8px;">
+                <label class="settings-label" style="font-size:0.75rem;" for="sync-server-url">동기화 서버 URL</label>
+                <input type="url" class="settings-control" id="sync-server-url" placeholder="https://api.example.com/sync" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+                <label class="settings-label" style="font-size:0.75rem;" for="sync-api-key">식별 토큰 / 패스워드</label>
+                <input type="password" class="settings-control" id="sync-api-key" placeholder="개인 보안 키 입력" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+              </div>
+
+              <div class="settings-hint">
+                ※ 같은 파일(파일명 + 크기 일치)을 다른 기기에서 열면 더 최근에 읽은 위치로 이동할지 물어봅니다.
               </div>
             </div>
           </div>
@@ -241,12 +310,18 @@
           <button class="toggle-sidebar-btn" id="toggle-sidebar-btn" title="사이드바 열기/닫기">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
           </button>
-          <span class="file-title-display" id="file-title-display">열린 파일 없음</span>
+          <div class="header-title-wrap">
+            <span class="file-title-display" id="file-title-display">열린 파일 없음</span>
+            <button class="current-chapter" id="current-chapter" style="display:none;" title="목차 열기"></button>
+          </div>
           <button class="header-bookmark-btn" id="bookmark-float-btn" title="이 위치 북마크에 추가" style="display: none;" aria-label="북마크 추가">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
           </button>
         </div>
         <div class="header-right">
+          <button class="toggle-sidebar-btn" id="autoscroll-btn" title="자동 스크롤" aria-label="자동 스크롤" style="display:none;">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 13 12 18 17 13"></polyline><polyline points="7 6 12 11 17 6"></polyline></svg>
+          </button>
           <button class="toggle-sidebar-btn" id="header-explorer-btn" title="파일 찾기" aria-label="파일 찾기">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
           </button>
@@ -339,6 +414,28 @@
       </div>
     </div>
 
+    <!-- 자동 스크롤 컨트롤 -->
+    <div class="autoscroll-bar" id="autoscroll-bar" aria-hidden="true">
+      <button class="as-btn" id="as-toggle" aria-label="일시정지">⏸</button>
+      <button class="as-btn" id="as-slower" aria-label="느리게">−</button>
+      <div class="as-speed"><span id="as-speed-val">5</span><small>속도</small></div>
+      <button class="as-btn" id="as-faster" aria-label="빠르게">＋</button>
+      <button class="as-btn as-close" id="as-close" aria-label="자동 스크롤 끄기">✕</button>
+    </div>
+
+    <!-- 파일 분류 메뉴 (길게 누르기) -->
+    <div class="fx-sheet-backdrop" id="fx-sheet" aria-hidden="true">
+      <div class="fx-sheet" role="dialog" aria-label="파일 메뉴">
+        <div class="fx-sheet-title" id="fx-sheet-title"></div>
+        <button class="fx-sheet-btn" data-act="open">📖 열기</button>
+        <button class="fx-sheet-btn" data-act="later">🔖 나중에 읽기</button>
+        <button class="fx-sheet-btn" data-act="done">✅ 완독으로 표시</button>
+        <button class="fx-sheet-btn" data-act="clear">↩️ 분류 해제</button>
+        <button class="fx-sheet-btn" data-act="folder">📁 파일이 있는 폴더로</button>
+        <button class="fx-sheet-btn fx-sheet-cancel" data-act="cancel">닫기</button>
+      </div>
+    </div>
+
     <!-- 모바일 사이드바 바깥 영역 (터치 시 닫기) -->
     <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
 
@@ -402,7 +499,13 @@
           <button class="fx-type-chip" data-type="epub">EPUB</button>
           <button class="fx-type-chip" data-type="zip">ZIP</button>
           <button class="fx-type-chip" data-type="reading">읽는 중</button>
+          <button class="fx-type-chip" data-type="later">나중에</button>
           <button class="fx-type-chip" data-type="unread">안 읽음</button>
+          <button class="fx-type-chip" data-type="done">완독</button>
+        </div>
+        <div class="fx-toolbar fx-toolbar-sub">
+          <label class="fx-check"><input type="checkbox" id="fx-hide-done"> 완독한 파일 숨기기</label>
+          <span class="fx-hint">파일을 길게 누르면 분류 메뉴</span>
         </div>
         <div class="fx-lib-status">
           <span id="fx-lib-status-text">스캔 전</span>
