@@ -23,6 +23,16 @@
 - 터치/볼륨키 페이지 넘김, 읽는 동안 화면 꺼짐 방지
 - 하드웨어 뒤로가기: 탐색기·사이드바를 먼저 닫고, 두 번 눌러 종료
 
+## 구성
+
+| 폴더 | 내용 |
+|---|---|
+| `app/` | 안드로이드 앱 (Kotlin + WebView) |
+| `desktop/` | Windows PC 버전 (Python + pywebview, `Viewer.exe`로 빌드) — 자세한 내용은 [desktop/README.md](desktop/README.md) |
+
+두 버전은 같은 리더 화면(`app.js`, `index.html`, `style.css`)을 쓰며, 파일 읽기·검색·목차 스캔 같은 네이티브 기능만 각각 Kotlin / Python으로 구현돼 있습니다.
+같은 GitHub 토큰을 넣으면 폰과 PC 사이에 읽은 위치가 동기화됩니다.
+
 ## 구조
 
 ```
