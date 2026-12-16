@@ -55,12 +55,13 @@
             <span id="toc-status" class="toc-status">파일을 열면 목차를 자동으로 만듭니다.</span>
             <button class="toc-small-btn" id="toc-rescan-btn">다시 찾기</button>
           </div>
+          <div class="toc-auto" id="toc-auto" style="display:none"></div>
           <input type="search" class="search-input toc-filter" id="toc-filter" placeholder="화 번호나 제목으로 찾기" aria-label="목차에서 찾기">
           <ul class="toc-list" id="toc-list"></ul>
           <details class="toc-advanced">
             <summary>목차 인식 규칙 직접 지정</summary>
-            <p class="toc-help">"1화", "제 3장", "[12]", "Chapter 5", "프롤로그" 같은 줄을 자동으로 찾습니다. 다른 형식이면 정규식을 입력하세요. (예: <code>^\d+\.\s</code>)</p>
-            <input type="text" class="settings-control" id="toc-pattern-input" placeholder="비워 두면 기본 규칙 사용" spellcheck="false">
+            <p class="toc-help">보통은 필요 없습니다. 화 번호가 1, 2, 3… 으로 이어지는 제목 형식을 자동으로 골라 중복 제목·'끝' 표시·작가의 말을 정리합니다. 그래도 안 맞을 때만 정규식을 입력하세요. 지금 연 작품(같은 작품의 다른 파일 포함)에만 적용됩니다. (예: <code>^\d+\.\s</code>)</p>
+            <input type="text" class="settings-control" id="toc-pattern-input" placeholder="비워 두면 자동 구분" spellcheck="false">
             <button class="toc-small-btn" id="toc-pattern-apply">적용</button>
           </details>
         </section>
@@ -526,6 +527,7 @@
 
   <!-- 비즈니스 로직 스크립트 연결 -->
   <script src="db.js"></script>
+  <script src="toc-engine.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

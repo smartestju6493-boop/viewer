@@ -573,7 +573,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val fileSize = if (isEpub && actualPath.startsWith("/")) File(actualPath).length() else androidBridge.getFileSize(uriStr)
-        val maxEntries = 10000
+        val maxEntries = 40000
         val maxTitleLen = 60
         val entries = JSONArray()
 

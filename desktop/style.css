@@ -1318,6 +1318,20 @@ body.is-android .welcome-screen { padding-bottom: 110px; }
 .toc-status-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .toc-status { font-size: 0.75rem; color: var(--text-muted); }
 .toc-filter { margin-bottom: 8px; }
+.toc-auto { font-size: 0.74rem; line-height: 1.5; margin: -2px 0 8px; padding: 8px 10px; border: 1px solid var(--panel-border); border-radius: 10px; }
+.toc-auto-line { color: var(--text-color); }
+.toc-auto-muted { color: var(--text-muted); }
+.toc-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.toc-chip { font-size: 0.72rem; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--panel-border); background: transparent; color: var(--text-color); cursor: pointer; white-space: nowrap; }
+.toc-chip span { color: var(--text-muted); margin-left: 2px; }
+.toc-chip.current { border-color: var(--accent-color); }
+.toc-chip.active { background: var(--accent-color); border-color: var(--accent-color); color: #fff; }
+.toc-chip.active span { color: rgba(255,255,255,0.8); }
+.toc-auto > .toc-chip { margin-top: 6px; }
+.toc-auto-check { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--text-muted); cursor: pointer; }
+.toc-item.toc-group { font-weight: 700; padding-top: 12px; }
+.toc-item.toc-special .toc-item-title { color: var(--accent-color); }
+.toc-item.toc-note { padding-left: 22px; font-size: 0.8rem; color: var(--text-muted); }
 .toc-list { list-style: none; overflow-y: auto; flex: 1; min-height: 120px; max-height: calc(100vh - 290px); margin: 0 -6px; }
 .toc-item {
   display: flex; align-items: baseline; gap: 8px; padding: 9px 8px; border-radius: 8px; cursor: pointer;

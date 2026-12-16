@@ -12,7 +12,7 @@ def build():
     print("패키징 대상 파일 검증 중...")
 
     # 필수 웹 에셋 파일 리스트
-    assets = ['index.html', 'style.css', 'app.js', 'db.js', 'search.worker.js']
+    assets = ['index.html', 'style.css', 'app.js', 'db.js', 'search.worker.js', 'toc-engine.js']
     
     # 윈도우 OS의 경우 세미콜론(;)을 구분자로 사용하여 add-data 매핑 리스트 구성
     add_data_args = []
