@@ -49,6 +49,7 @@ const state = {
     lastExplorerPath: null,
     // v4
     tocPattern: '',
+    tocPrefs: { files: {}, series: {} },
     autoScrollSpeed: 5,
     blankLines: 'keep',
     mergeLines: false,
@@ -3581,7 +3582,10 @@ function onReaderFileOpened() {
 
 const DEFAULT_TOC_PATTERN = String.raw`^[\uFEFF \t　]*(?:(?:제[ \t]*)?\d{1,5}[ \t]*(?:화|장|편|권|부|회|챕터)(?=$|[\s.:·\-–—~\]\)>》〉】」』,(\[<《〈【「『])|[\[<〈《【「『(][ \t]*(?:제[ \t]*)?\d{1,5}[ \t]*(?:화|장|회)?[ \t]*[\]>〉》】」』)]|(?:chapter|chap\.?|ch\.|episode|ep\.)[ \t]*\d{1,5}(?!\d)|#[ \t]*\d{1,5}(?!\d)|(?:프롤로그|에필로그|외전|서장|종장|번외|후기|작가의[ \t]*말|prologue|epilogue)(?=$|[\s.:·\-–—~\]\)>》〉】」』,(\[<《〈【「『0-9]))`;
 
-const tocState = { entries: [], scanning: false, error: '', truncated: false, currentIdx: -1, progress: 0 };
+const tocState = {
+  entries: [], scanning: false, error: '', truncated: false, currentIdx: -1, progress: 0,
+  raw: null, mode: 'auto', analysis: null, chapterTotal: 0, prefSource: ''
+};
 
 function tocSupported() {
   if (state.isAndroid) return !!(window.AndroidBridge && window.AndroidBridge.scanToc);
@@ -3589,13 +3593,75 @@ function tocSupported() {
   return false;
 }
 
+/* --- 작품별 목차 설정 기억 (파일 단위 + 같은 작품의 다른 파일) --- */
+function tocKeys() {
+  const f = v4CurrentFile();
+  if (!f || !f.name) return { file: '', series: '' };
+  let series = '';
+  try { series = window.TocEngine ? window.TocEngine.seriesKey(f.name) : ''; } catch (e) {}
+  return { file: `${f.name}|${f.size}`, series: series.length >= 2 ? series : '' };
+}
+
+function tocPrefsStore() {
+  let s = state.settings.tocPrefs;
+  if (!s || typeof s !== 'object') s = state.settings.tocPrefs = {};
+  if (!s.files || typeof s.files !== 'object') s.files = {};
+  if (!s.series || typeof s.series !== 'object') s.series = {};
+  return s;
+}
+
+function tocGetPrefs() {
+  const k = tocKeys();
+  const s = tocPrefsStore();
+  const fp = k.file ? s.files[k.file] : null;
+  const sp = k.series ? s.series[k.series] : null;
+  const out = Object.assign({}, sp || {}, fp || {});
+  out.source = fp ? 'file' : (sp ? 'series' : '');
+  return out;
+}
+
+function tocSavePrefs(patch) {
+  const k = tocKeys();
+  if (!k.file) return;
+  const s = tocPrefsStore();
+  const apply = (bucket, key) => {
+    if (!key) return;
+    const cur = Object.assign({}, bucket[key] || {}, patch);
+    Object.keys(cur).forEach((x) => {
+      if (cur[x] === null || cur[x] === undefined || cur[x] === '' || cur[x] === false) delete cur[x];
+    });
+    delete cur.at;
+    if (Object.keys(cur).length === 0) {
+      delete bucket[key];
+      return;
+    }
+    cur.at = Date.now();
+    bucket[key] = cur;
+    // 오래된 기록 정리 (각 300개까지)
+    const keys = Object.keys(bucket);
+    if (keys.length > 300) {
+      keys.sort((x, y) => (bucket[x].at || 0) - (bucket[y].at || 0))
+        .slice(0, keys.length - 300).forEach((x) => { delete bucket[x]; });
+    }
+  };
+  apply(s.files, k.file);
+  apply(s.series, k.series);
+  persistSettingsQuiet();
+}
+
 function startTocScan() {
   const f = v4CurrentFile();
   tocState.entries = [];
+  tocState.raw = null;
+  tocState.analysis = null;
+  tocState.chapterTotal = 0;
   tocState.currentIdx = -1;
   tocState.error = '';
   tocState.truncated = false;
   tocState.progress = 0;
+  const prefs = tocGetPrefs();
+  const patInput = document.getElementById('toc-pattern-input');
+  if (patInput) patInput.value = prefs.pattern || '';
   if (!f) {
     tocState.scanning = false;
     renderTocList();
@@ -3608,10 +3674,12 @@ function startTocScan() {
     renderTocList();
     return;
   }
+  const custom = String(prefs.pattern || '').trim();
+  tocState.mode = custom ? 'custom' : (window.TocEngine ? 'auto' : 'legacy');
+  const pattern = custom || (tocState.mode === 'auto' ? window.TocEngine.CANDIDATE_PATTERN : DEFAULT_TOC_PATTERN);
   tocState.scanning = true;
   renderTocList();
   updateCurrentChapter(true);
-  const pattern = (state.settings.tocPattern || '').trim() || DEFAULT_TOC_PATTERN;
   try {
     if (state.isAndroid) {
       window.AndroidBridge.scanToc(state.androidUri, state.encoding || 'utf-8', pattern);
@@ -3634,18 +3702,11 @@ window.onTocProgress = function (pct) {
 
 window.onTocResult = function (entries, truncated) {
   tocState.scanning = false;
-  const out = [];
-  let last = -Infinity;
-  (entries || []).forEach((e) => {
-    if (typeof e.offset !== 'number' || e.offset - last < 2) return;
-    out.push({ title: String(e.title || '').trim(), offset: e.offset });
-    last = e.offset;
-  });
-  tocState.entries = out;
+  tocState.raw = (entries || [])
+    .filter(e => e && typeof e.offset === 'number')
+    .map(e => ({ title: String(e.title || '').trim(), offset: e.offset }));
   tocState.truncated = !!truncated;
-  tocState.currentIdx = -1;
-  renderTocList();
-  updateCurrentChapter(true);
+  tocApplyAnalysis();
 };
 
 window.onTocError = function (msg) {
@@ -3653,6 +3714,113 @@ window.onTocError = function (msg) {
   tocState.error = msg || '목차를 만들지 못했습니다.';
   renderTocList();
 };
+
+/** 모아 둔 후보 줄로 목차를 만든다 (형식 바꾸기·작가의 말 표시는 다시 스캔하지 않고 여기서 처리) */
+function tocApplyAnalysis() {
+  const raw = tocState.raw || [];
+  let list = null;
+  tocState.analysis = null;
+  tocState.prefSource = '';
+  if (tocState.mode === 'auto' && window.TocEngine) {
+    const prefs = tocGetPrefs();
+    const base = { fileSize: v4FileSize() || 0, showNotes: !!prefs.showNotes };
+    try {
+      let res = window.TocEngine.analyze(raw, base);
+      if (prefs.family && prefs.family !== res.family) {
+        const fam = res.families.find(x => x.id === prefs.family);
+        const best = res.families.find(x => x.id === res.family);
+        // 같은 작품의 다른 파일에서 고른 형식은, 이 파일에서도 충분히 나올 때만 따른다
+        if (fam && (prefs.source === 'file' || !best || fam.count >= best.count * 0.5)) {
+          res = window.TocEngine.analyze(raw, Object.assign({ preferFamily: prefs.family }, base));
+          tocState.prefSource = prefs.source;
+        }
+      } else if (prefs.family) {
+        tocState.prefSource = prefs.source;
+      }
+      tocState.analysis = res;
+      list = res.entries;
+    } catch (e) {
+      console.warn('목차 자동 구분 실패', e);
+      list = null;
+    }
+    if (!list) {
+      // 엔진이 실패하면 예전 기본 규칙으로 걸러서라도 보여준다
+      const legacy = new RegExp(DEFAULT_TOC_PATTERN, 'i');
+      list = raw.filter(e => legacy.test(e.title)).map(e => ({ title: e.title, offset: e.offset, level: 1, kind: 'chapter' }));
+    }
+  } else {
+    list = raw.map(e => ({ title: e.title, offset: e.offset, level: 1, kind: 'chapter' }));
+  }
+
+  const out = [];
+  let last = -Infinity;
+  list.forEach((e) => {
+    if (typeof e.offset !== 'number' || e.offset - last < 2) return;
+    out.push(Object.assign({}, e, { title: String(e.title || '').trim() }));
+    last = e.offset;
+  });
+  let ci = 0;
+  out.forEach((e) => {
+    if (e.kind === 'chapter') ci++;
+    e.ci = ci;
+  });
+  tocState.chapterTotal = ci;
+  tocState.entries = out;
+  tocState.currentIdx = -1;
+  renderTocList();
+  updateCurrentChapter(true);
+}
+
+function tocStatsText(stats) {
+  if (!stats) return '';
+  const parts = [];
+  if (stats.duplicates > 0) parts.push(`중복 제목 ${stats.duplicates}개`);
+  if (stats.endMarkers > 0) parts.push(`'끝' 표시 ${stats.endMarkers}개`);
+  if (stats.notesHidden > 0) parts.push(`작가의 말 ${stats.notesHidden}개`);
+  return parts.length ? `${parts.join(', ')} 정리함` : '';
+}
+
+function renderTocAuto() {
+  const box = document.getElementById('toc-auto');
+  if (!box) return;
+  if (!v4CurrentFile() || tocState.scanning || tocState.error || !tocState.raw) {
+    box.innerHTML = '';
+    box.style.display = 'none';
+    return;
+  }
+  let html = '';
+  if (tocState.mode === 'custom') {
+    html = `<div class="toc-auto-line">직접 지정한 규칙으로 찾는 중 (이 작품만)</div>
+      <button class="toc-chip" data-toc-action="reset">자동 구분으로 되돌리기</button>`;
+  } else if (tocState.mode === 'auto' && tocState.analysis) {
+    const a = tocState.analysis;
+    const prefs = tocGetPrefs();
+    const cur = a.families.find(x => x.id === a.family);
+    const head = cur ? `<b>${escapeHTML(cur.label)}</b> 형식으로 ${tocState.chapterTotal}화 구분` : '이어지는 화 번호를 찾지 못했습니다';
+    const cleaned = tocStatsText(a.stats);
+    html += `<div class="toc-auto-line">${head}${cleaned ? ` · <span class="toc-auto-muted">${escapeHTML(cleaned)}</span>` : ''}</div>`;
+    // 다른 형식은 어느 정도 개수가 나올 때만 고를 수 있게 (본문 속 '1.' 같은 소수 후보는 숨김)
+    const mainCount = cur ? cur.count : 0;
+    const choices = a.families.filter(f => f.id === a.family || f.count >= Math.max(5, mainCount * 0.15));
+    if (choices.length >= 2 || prefs.family) {
+      html += '<div class="toc-chips">';
+      html += `<button class="toc-chip${!tocState.prefSource ? ' active' : ''}" data-toc-fam="">자동</button>`;
+      choices.forEach((f) => {
+        const on = tocState.prefSource && f.id === a.family;
+        html += `<button class="toc-chip${on ? ' active' : ''}${f.id === a.family ? ' current' : ''}" data-toc-fam="${escapeHTML(f.id)}">${escapeHTML(f.label)} <span>${f.count}</span></button>`;
+      });
+      html += '</div>';
+    }
+    if ((a.stats && a.stats.notesHidden > 0) || prefs.showNotes) {
+      html += `<label class="toc-auto-check"><input type="checkbox" id="toc-show-notes"${prefs.showNotes ? ' checked' : ''}> 작가의 말·공지도 목차에 표시</label>`;
+    }
+    if (tocState.prefSource === 'series') {
+      html += '<div class="toc-auto-muted">같은 작품의 다른 파일에서 고른 형식을 따랐습니다.</div>';
+    }
+  }
+  box.innerHTML = html;
+  box.style.display = html ? '' : 'none';
+}
 
 function tocIndexForOffset(offset) {
   const e = tocState.entries;
@@ -3677,6 +3845,7 @@ function renderTocList() {
   if (!list || !st) return;
   const rescan = document.getElementById('toc-rescan-btn');
   if (rescan) rescan.disabled = tocState.scanning || !v4CurrentFile();
+  renderTocAuto();
 
   if (!v4CurrentFile()) {
     st.textContent = '파일을 열면 목차를 자동으로 만듭니다.';
@@ -3694,9 +3863,12 @@ function renderTocList() {
     return;
   }
   const n = tocState.entries.length;
-  st.textContent = n ? `${n}개 항목${tocState.truncated ? ' (앞부분만)' : ''}` : '목차 없음';
+  const extra = n - tocState.chapterTotal;
+  st.textContent = n
+    ? `${tocState.chapterTotal}화${extra > 0 ? ` + ${extra}` : ''}${tocState.truncated ? ' (앞부분만)' : ''}`
+    : '목차 없음';
   if (n === 0) {
-    list.innerHTML = '<li class="toc-empty">"1화", "제 3장", "[12]" 같은 제목 줄을 찾지 못했습니다.<br>아래 <b>목차 인식 규칙 직접 지정</b>에서 형식을 입력해 보세요.</li>';
+    list.innerHTML = '<li class="toc-empty">"1화", "제 3장", "[12]" 같은 제목 줄을 찾지 못했습니다.<br>파일에 화 제목이 없을 수도 있습니다. 형식이 따로 있다면 아래 <b>목차 인식 규칙 직접 지정</b>에 입력해 보세요.</li>';
     return;
   }
 
@@ -3713,7 +3885,8 @@ function renderTocList() {
     }
     shown++;
     const pct = Math.min(100, (e.offset / size) * 100);
-    html += `<li class="toc-item${i === tocState.currentIdx ? ' current' : ''}" data-i="${i}"><span class="toc-item-title">${escapeHTML(e.title)}</span><span class="toc-item-pct">${pct.toFixed(pct < 10 ? 1 : 0)}%</span></li>`;
+    const cls = e.level === 0 ? ' toc-group' : (e.level === 2 ? ' toc-note' : (e.kind !== 'chapter' ? ' toc-special' : ''));
+    html += `<li class="toc-item${cls}${i === tocState.currentIdx ? ' current' : ''}" data-i="${i}"><span class="toc-item-title">${escapeHTML(e.title)}</span><span class="toc-item-pct">${pct.toFixed(pct < 10 ? 1 : 0)}%</span></li>`;
   });
   list.innerHTML = shown ? html : `<li class="toc-empty">'${escapeHTML(q)}'와 일치하는 항목이 없습니다.</li>`;
 }
@@ -3752,7 +3925,10 @@ function updateCurrentChapter(force = false) {
     btn.style.display = 'none';
     return;
   }
-  btn.textContent = `${tocState.entries[idx].title}  ·  ${idx + 1}/${tocState.entries.length}`;
+  const cur = tocState.entries[idx];
+  btn.textContent = cur.kind === 'chapter' && tocState.chapterTotal
+    ? `${cur.title}  ·  ${cur.ci}/${tocState.chapterTotal}`
+    : cur.title;
   btn.style.display = '';
 }
 
@@ -3785,9 +3961,13 @@ function initTocUI() {
   const chap = document.getElementById('current-chapter');
   if (chap) chap.addEventListener('click', openTocPanel);
 
+  // 예전 버전의 '전체 공통 규칙'은 더 이상 쓰지 않음 (자동 구분이 대신함)
+  if (state.settings.tocPattern) {
+    state.settings.tocPattern = '';
+    persistSettingsQuiet();
+  }
   const patInput = document.getElementById('toc-pattern-input');
   const patApply = document.getElementById('toc-pattern-apply');
-  if (patInput) patInput.value = state.settings.tocPattern || '';
   if (patApply) patApply.addEventListener('click', () => {
     const val = patInput.value.trim();
     if (val) {
@@ -3798,11 +3978,41 @@ function initTocUI() {
         return;
       }
     }
-    state.settings.tocPattern = val;
-    persistSettingsQuiet();
-    showToast(val ? '목차 규칙을 적용했습니다.' : '기본 목차 규칙으로 되돌렸습니다.');
+    if (!v4CurrentFile()) {
+      showToast('파일을 연 뒤에 적용할 수 있습니다.');
+      return;
+    }
+    tocSavePrefs({ pattern: val || null });
+    showToast(val ? '이 작품에 직접 지정한 규칙을 적용했습니다.' : '자동 구분으로 되돌렸습니다.');
     startTocScan();
   });
+
+  const auto = document.getElementById('toc-auto');
+  if (auto) {
+    auto.addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-toc-fam]');
+      if (chip) {
+        const fam = chip.getAttribute('data-toc-fam') || null;
+        tocSavePrefs({ family: fam });
+        tocApplyAnalysis();
+        const label = fam && window.TocEngine ? (window.TocEngine.FAMILY_LABEL[fam] || fam) : '';
+        showToast(fam ? `'${label}' 형식으로 나눴습니다. 이 작품은 다음에도 이렇게 나눕니다.` : '자동 구분으로 되돌렸습니다.');
+        return;
+      }
+      const act = e.target.closest('[data-toc-action="reset"]');
+      if (act) {
+        tocSavePrefs({ pattern: null, family: null });
+        showToast('자동 구분으로 되돌렸습니다.');
+        startTocScan();
+      }
+    });
+    auto.addEventListener('change', (e) => {
+      if (e.target && e.target.id === 'toc-show-notes') {
+        tocSavePrefs({ showNotes: !!e.target.checked });
+        tocApplyAnalysis();
+      }
+    });
+  }
 
   // 인코딩을 바꾸면 제목 글자가 달라지므로 다시 찾기
   DOM.encodingSelect.addEventListener('change', () => {

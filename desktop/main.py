@@ -1089,7 +1089,7 @@ class API:
         codec = self._py_encoding(encoding)
         file_size = os.path.getsize(actual_path) or 1
 
-        max_entries = 10000
+        max_entries = 40000
         max_title_len = 60
         entries = []
 
