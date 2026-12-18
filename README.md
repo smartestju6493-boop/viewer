@@ -3,7 +3,7 @@
 수백 MB~GB 단위의 TXT·EPUB 소설 파일을 끊김 없이 읽기 위한 안드로이드 뷰어입니다.
 네이티브 셸(Kotlin, WebView) 위에 HTML/JS 리더 화면을 올린 하이브리드 구조입니다.
 
-**현재 버전: 안드로이드 1.3 / PC 2.3** · 버전별 변경 내용은 [CHANGELOG.md](CHANGELOG.md)에 정리돼 있습니다.
+**현재 버전: 안드로이드 1.3 / PC 2.3.1** · 버전별 변경 내용은 [CHANGELOG.md](CHANGELOG.md)에 정리돼 있습니다.
 
 ## 주요 기능
 

@@ -3247,6 +3247,11 @@ function appendLibraryBatch() {
 // 실행 환경(안드로이드/데스크톱/브라우저)에 따라 보이는 메뉴 조정 — 여러 번 호출해도 안전
 function applyExplorerEnvironmentUI() {
   const lib = hasLibrarySupport();
+  // PC: 안내 문구를 마우스·키보드 기준으로
+  if (!state.isAndroid) {
+    const hint = document.querySelector('#fx-library-view .fx-hint');
+    if (hint) hint.textContent = '↑↓·키패드 8/2로 이동, Enter로 열기 · 오른쪽 클릭: 분류 메뉴';
+  }
   const libTab = document.querySelector('.fx-tab[data-fx-tab="library"]');
   if (libTab) libTab.style.display = lib ? '' : 'none';
   ['home-library-btn', 'open-library-btn'].forEach((id) => {
@@ -3415,20 +3420,131 @@ async function initInAppExplorer() {
   // 환경별 메뉴 정리 + 캐시된 서재 목록 미리 읽기 (폴더 필터용)
   applyExplorerEnvironmentUI();
 
-  // 데스크톱 단축키: Esc = 닫기, Backspace = 상위 폴더
+  // 데스크톱 단축키: Esc = 닫기, Backspace = 상위 폴더, 방향키·키패드 = 목록 이동, Enter = 열기
   document.addEventListener('keydown', (e) => {
     if (!explorerState.open) return;
-    const tag = (document.activeElement && document.activeElement.tagName) || '';
-    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    const sheet = document.getElementById('fx-sheet');
+    if (sheet && sheet.classList.contains('show')) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeFileSheet();
+      }
+      return;
+    }
+    const el = document.activeElement;
+    const tag = (el && el.tagName) || '';
+    const textTypes = ['text', 'search', 'password', 'url', 'number', 'email', ''];
+    const typing = tag === 'TEXTAREA' || (tag === 'INPUT' && textTypes.includes((el.type || '').toLowerCase()));
     if (e.key === 'Escape') {
       e.preventDefault();
       closeExplorer();
-    } else if (e.key === 'Backspace' && !typing && explorerState.tab === 'folder' && explorerState.parentPath) {
+      return;
+    }
+    if (e.key === 'Backspace' && !typing && tag !== 'SELECT' && explorerState.tab === 'folder' && explorerState.parentPath) {
       e.preventDefault();
       navigateExplorer(explorerState.parentPath);
+      return;
+    }
+    if (tag === 'SELECT' || e.ctrlKey || e.altKey || e.metaKey) return;
+    const action = fxKeyAction(e, typing);
+    if (!action) return;
+    if (fxKeyboardMove(action)) {
+      e.preventDefault();
+      e.stopPropagation();
     }
   }, true);
 
+}
+
+/* ---------- 탐색기 키보드 이동 (PC) ----------
+ * 리더 화면과 같은 키 배치: ↑ / 8 한 줄 위, ↓ / 2 한 줄 아래, PgUp / 9 한 화면 위, PgDn / 3 한 화면 아래,
+ * Home / 7 맨 위, End / 1 맨 아래, Enter 열기. 검색칸에 입력 중일 때는 숫자는 그대로 입력되고 방향키·PgUp/PgDn·Enter만 목록에 쓰임 */
+function fxKeyAction(e, typing) {
+  const k = e.key;
+  const c = e.code;
+  const digit = (n) => !typing && (c === `Numpad${n}` || k === String(n));
+  if (k === 'ArrowUp' || digit(8)) return 'up';
+  if (k === 'ArrowDown' || digit(2)) return 'down';
+  if (k === 'PageUp' || digit(9)) return 'pageup';
+  if (k === 'PageDown' || digit(3)) return 'pagedown';
+  if ((!typing && k === 'Home') || digit(7)) return 'home';
+  if ((!typing && k === 'End') || digit(1)) return 'end';
+  if (k === 'Enter') return 'enter';
+  return null;
+}
+
+function fxActiveList() {
+  return explorerState.tab === 'library' ? FX.libList : FX.list;
+}
+
+function fxRowVisible(list, row) {
+  const lr = list.getBoundingClientRect();
+  const rr = row.getBoundingClientRect();
+  return rr.bottom > lr.top + 2 && rr.top < lr.bottom - 2;
+}
+
+function fxFirstVisibleIndex(list, rows) {
+  const top = list.getBoundingClientRect().top;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].getBoundingClientRect().bottom > top + 2) return i;
+  }
+  return rows.length - 1;
+}
+
+function fxKeyboardMove(action) {
+  const list = fxActiveList();
+  if (!list) return false;
+  let rows = Array.from(list.querySelectorAll('.fx-row'));
+  if (!rows.length) return false;
+
+  let cur = rows.findIndex(r => r.classList.contains('kbd'));
+  // 휠로 멀리 스크롤해서 선택 줄이 화면 밖이면, 지금 보이는 곳에서 다시 시작
+  if (cur >= 0 && !fxRowVisible(list, rows[cur])) {
+    rows[cur].classList.remove('kbd');
+    cur = -1;
+  }
+
+  if (action === 'enter') {
+    if (cur < 0) return false;
+    rows[cur].click();
+    return true;
+  }
+
+  const rowH = rows[0].offsetHeight || 60;
+  const page = Math.max(1, Math.floor(list.clientHeight / rowH) - 1);
+  let next;
+  if (cur < 0) {
+    const first = fxFirstVisibleIndex(list, rows);
+    if (action === 'home') next = 0;
+    else if (action === 'end') next = rows.length - 1;
+    else if (action === 'pagedown') next = first + page;
+    else if (action === 'pageup') next = first - page;
+    else next = first; // 처음 누르면 화면에 보이는 첫 줄부터 표시
+  } else if (action === 'up') next = cur - 1;
+  else if (action === 'down') next = cur + 1;
+  else if (action === 'pageup') next = cur - page;
+  else if (action === 'pagedown') next = cur + page;
+  else if (action === 'home') next = 0;
+  else next = rows.length - 1;
+
+  // 전체 텍스트 목록은 나눠서 그리므로, 끝 쪽으로 가면 다음 묶음을 미리 붙임
+  if (list === FX.libList && (action === 'end' || next >= rows.length - 2)) {
+    if (action === 'end') {
+      while (libraryState.rendered < libraryState.rows.length) appendLibraryBatch();
+    } else {
+      appendLibraryBatch();
+    }
+    rows = Array.from(list.querySelectorAll('.fx-row'));
+    if (action === 'end') next = rows.length - 1;
+  }
+
+  next = Math.max(0, Math.min(rows.length - 1, next));
+  if (cur >= 0) rows[cur].classList.remove('kbd');
+  const target = rows[next];
+  target.classList.add('kbd');
+  if (next === 0) list.scrollTop = 0;
+  else target.scrollIntoView({ block: 'nearest' });
+  return true;
 }
 
 // 이전 버전 호환용 별칭

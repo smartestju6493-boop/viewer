@@ -1248,6 +1248,7 @@ body.is-android .reader-viewport {
   border-bottom: 1px solid var(--panel-border); user-select: none;
 }
 .fx-row:active { background: var(--fx-row-hover); }
+.fx-row.kbd { background: var(--accent-light, var(--fx-row-hover)); box-shadow: inset 3px 0 0 var(--accent-color); }
 .fx-row-icon { font-size: 1.45rem; width: 32px; text-align: center; flex-shrink: 0; }
 .fx-row-body { flex: 1; min-width: 0; }
 .fx-row-name { font-size: 0.92rem; line-height: 1.35; word-break: break-all;
