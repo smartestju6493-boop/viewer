@@ -41,6 +41,7 @@
             <button id="open-explorer-btn" class="files-action-btn primary">📂 파일 찾기 <small>폴더별 탐색</small></button>
             <button id="open-library-btn" class="files-action-btn">📚 전체 텍스트 모아보기 <small>기기 안 TXT·EPUB·ZIP</small></button>
             <button id="file-select-btn" class="files-action-link">시스템 파일 선택기로 열기</button>
+            <button id="ni-current-btn" class="files-action-link">🔎 지금 읽는 작품의 연재처 정보</button>
           </div>
 
           <h2 class="settings-label" style="margin-top: 10px;">최근 읽은 파일</h2>
@@ -295,6 +296,50 @@
             </div>
           </div>
 
+          <!-- 연재처 정보 (novel-info.js) -->
+          <div class="settings-group" id="ni-settings" style="margin-top:20px; border-top:1px solid var(--border-color); padding-top:15px; display:flex; flex-direction:column; gap:8px;">
+            <span class="settings-label">연재처 정보 찾기</span>
+            <div class="settings-hint" style="margin:0;">파일 이름으로 연재처(네이버 시리즈·카카오페이지·리디·문피아·노벨피아·조아라 등)를 찾아 평점·댓글·조회수·화수를 보여 줍니다. 전체 텍스트 목록의 <b>🔎 연재처 찾기</b>나 파일을 길게 눌러 <b>연재처 정보</b>에서 씁니다.</div>
+            <label class="settings-label" style="font-size:0.75rem;" for="ni-provider">찾는 데 쓸 서비스</label>
+            <select class="settings-control" id="ni-provider" style="font-size:0.8rem; padding:8px;">
+              <option value="ollama">Ollama 웹 검색 (무료 계정으로 시작)</option>
+              <option value="groq">Groq Compound (검색 1천 번 약 5달러)</option>
+              <option value="claude">Claude API (검색 1천 번 약 10달러 + 사용량)</option>
+            </select>
+            <div data-ni-for="ollama" style="display:flex; flex-direction:column; gap:8px;">
+              <label class="settings-label" style="font-size:0.75rem;" for="ni-ollama-key">Ollama API 키 (웹 검색용)</label>
+              <input type="password" id="ni-ollama-key" autocomplete="off" placeholder="ollama.com/settings/keys 에서 만든 키" class="settings-control" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+              <label class="settings-label" style="font-size:0.75rem;" for="ni-ollama-model">숫자 정리를 맡길 모델 (선택)</label>
+              <input type="text" id="ni-ollama-model" autocomplete="off" placeholder="예: qwen3:8b · 비워 두면 AI 없이 읽음" class="settings-control" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+              <label class="settings-label" style="font-size:0.75rem;" for="ni-ollama-host">Ollama 주소</label>
+              <input type="url" id="ni-ollama-host" autocomplete="off" placeholder="http://localhost:11434" class="settings-control" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+              <div class="settings-hint" style="margin:0;">폰에서 PC의 Ollama를 쓰려면 PC 주소(예: http://192.168.0.10:11434)를 넣고, PC에서 OLLAMA_HOST=0.0.0.0 으로 실행하세요.</div>
+            </div>
+            <div data-ni-for="groq" style="display:none; flex-direction:column; gap:8px;">
+              <label class="settings-label" style="font-size:0.75rem;" for="ni-groq-key">Groq API 키</label>
+              <input type="password" id="ni-groq-key" autocomplete="off" placeholder="gsk_..." class="settings-control" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+            </div>
+            <div data-ni-for="claude" style="display:none; flex-direction:column; gap:8px;">
+              <label class="settings-label" style="font-size:0.75rem;" for="ni-claude-key">Claude API 키</label>
+              <input type="password" id="ni-claude-key" autocomplete="off" placeholder="sk-ant-..." class="settings-control" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+              <label class="settings-label" style="font-size:0.75rem;" for="ni-claude-model">모델</label>
+              <input type="text" id="ni-claude-model" autocomplete="off" placeholder="claude-haiku-5-5" class="settings-control" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
+            </div>
+            <label class="settings-label" style="font-size:0.75rem;" for="ni-refresh">숫자 자동 새로고침</label>
+            <select class="settings-control" id="ni-refresh" style="font-size:0.8rem; padding:8px;">
+              <option value="0">끄기</option>
+              <option value="1">매일</option>
+              <option value="3">3일마다</option>
+              <option value="7">7일마다</option>
+              <option value="30">30일마다</option>
+            </select>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <button class="toc-small-btn" id="ni-test-btn">연결 확인</button>
+              <span class="settings-hint" id="ni-test-status" style="margin:0;"></span>
+            </div>
+            <div class="settings-hint" style="margin:0;">※ 키는 이 기기에만 저장됩니다. 검색은 작품마다 한 번만 하고, 그 뒤로는 연결한 페이지만 정한 주기로 엽니다. 19세 작품처럼 로그인해야 보이는 숫자는 못 가져올 수 있어요. 개인 서재 정리 용도로만 쓰세요.</div>
+          </div>
+
         </section>
       </div>
     </aside>
@@ -432,6 +477,7 @@
         <button class="fx-sheet-btn" data-act="later">🔖 나중에 읽기</button>
         <button class="fx-sheet-btn" data-act="done">✅ 완독으로 표시</button>
         <button class="fx-sheet-btn" data-act="clear">↩️ 분류 해제</button>
+        <button class="fx-sheet-btn" data-act="info">🔎 연재처 정보 (평점·댓글·조회수)</button>
         <button class="fx-sheet-btn" data-act="folder">📁 파일이 있는 폴더로</button>
         <button class="fx-sheet-btn fx-sheet-cancel" data-act="cancel">닫기</button>
       </div>
@@ -492,6 +538,8 @@
             <option value="name">이름순</option>
             <option value="size">크기순</option>
             <option value="folder">폴더별</option>
+            <option value="rating">연재처 평점순</option>
+            <option value="views">연재처 조회수순</option>
           </select>
         </div>
         <div class="fx-type-chips" id="fx-type-chips">
@@ -510,8 +558,9 @@
         </div>
         <div class="fx-lib-status">
           <span id="fx-lib-status-text">스캔 전</span>
-          <button class="fx-rescan-btn" id="fx-rescan-btn">다시 스캔</button>
+          <span class="ni-lib-btns"><button class="fx-rescan-btn" id="ni-batch-btn" title="보이는 목록의 작품을 연재처에서 찾아 평점·조회수를 붙입니다">🔎 연재처 찾기</button><button class="fx-rescan-btn" id="fx-rescan-btn">다시 스캔</button></span>
         </div>
+        <div class="ni-batch-bar" id="ni-batch-bar" style="display:none;"><span id="ni-batch-text"></span><button class="fx-rescan-btn" id="ni-batch-stop">멈추기</button></div>
         <ul class="fx-list" id="fx-lib-list"></ul>
       </div>
 
@@ -529,5 +578,6 @@
   <script src="db.js"></script>
   <script src="toc-engine.js"></script>
   <script src="app.js"></script>
+  <script src="novel-info.js"></script>
 </body>
 </html>

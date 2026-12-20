@@ -3196,6 +3196,7 @@ function renderLibraryList() {
   if (sort === 'name') rows.sort(byName);
   else if (sort === 'size') rows.sort((a, b) => (b.size || 0) - (a.size || 0));
   else if (sort === 'folder') rows.sort((a, b) => fxCollator.compare(a.dir || '', b.dir || '') || byName(a, b));
+  else if ((sort === 'rating' || sort === 'views') && window.niSortValue) rows.sort((a, b) => window.niSortValue(b, sort) - window.niSortValue(a, sort) || byName(a, b));
   else rows.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
 
   libraryState.rows = rows;
@@ -3227,9 +3228,10 @@ function appendLibraryBatch() {
     if (grouped && (i === 0 || rows[i - 1].dir !== f.dir)) {
       html += `<li class="fx-group-header">📁 ${escapeHTML(fxShortDir(f.dir || ''))}</li>`;
     }
+    const niLine = window.niRowSuffix ? window.niRowSuffix(f) : '';
     const meta = grouped
-      ? `${formatBytes(f.size || 0)} · ${fxDate(f.mtime)}`
-      : `${formatBytes(f.size || 0)} · ${fxDate(f.mtime)} · ${fxShortDir(f.dir || '')}`;
+      ? `${formatBytes(f.size || 0)} · ${fxDate(f.mtime)}${niLine}`
+      : `${formatBytes(f.size || 0)} · ${fxDate(f.mtime)}${niLine} · ${fxShortDir(f.dir || '')}`;
     const right = fxExt(f.name) === 'zip'
       ? '<span class="fx-badge zip">압축풀기</span>'
       : statusBadgeHtml(f.path, f.name, f.size, lookup);
@@ -4580,6 +4582,7 @@ function initClassificationUI() {
     else if (act === 'later') { setFileStatus(f.path, 'later'); showToast('나중에 읽기로 분류했습니다.'); refreshExplorerLists(); }
     else if (act === 'done') { setFileStatus(f.path, 'done'); showToast('완독으로 표시했습니다.'); refreshExplorerLists(); }
     else if (act === 'clear') { setFileStatus(f.path, null); showToast('분류를 해제했습니다.'); refreshExplorerLists(); }
+    else if (act === 'info') { if (window.niOpen) window.niOpen(f); }
     else if (act === 'folder') {
       switchExplorerTab('folder');
       navigateExplorer(f.dir || fxDirname(f.path));
@@ -4968,6 +4971,7 @@ async function initV4Features() {
     initClassificationUI();
     initSyncUI();
   }
+  if (window.initNovelInfo) window.initNovelInfo();
   await refreshFontList();
   applyV4Settings();
 }

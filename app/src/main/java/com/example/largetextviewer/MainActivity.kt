@@ -301,6 +301,100 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /* ---------- 연재처 정보: 네트워크 요청 ---------- */
+
+    private val httpUserAgent = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
+    private val httpMaxBytes = 2_500_000
+
+    fun startHttpRequest(id: String, reqJson: String) {
+        Thread {
+            val out = JSONObject()
+            try {
+                val req = JSONObject(reqJson)
+                val urlStr = req.getString("url")
+                if (!urlStr.startsWith("http://") && !urlStr.startsWith("https://")) throw IllegalArgumentException("http(s) 주소만 열 수 있습니다")
+                var url = java.net.URL(urlStr)
+                var redirects = 0
+                val method = req.optString("method", "GET").uppercase()
+                val body = req.optString("body", "")
+                val headers = req.optJSONObject("headers")
+                val timeout = req.optInt("timeout", 30000)
+                var opened: java.net.HttpURLConnection? = null
+                while (opened == null) {
+                    val c = url.openConnection() as java.net.HttpURLConnection
+                    c.requestMethod = method
+                    c.connectTimeout = 15000
+                    c.readTimeout = timeout
+                    c.instanceFollowRedirects = false
+                    c.setRequestProperty("User-Agent", httpUserAgent)
+                    if (headers != null) {
+                        val keys = headers.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            c.setRequestProperty(k, headers.optString(k))
+                        }
+                    }
+                    if (body.isNotEmpty() && method != "GET") {
+                        c.doOutput = true
+                        c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    }
+                    val rc = c.responseCode
+                    val loc = c.getHeaderField("Location")
+                    if (rc in 300..399 && loc != null && redirects < 5 && method == "GET") {
+                        url = java.net.URL(url, loc)
+                        redirects++
+                        c.disconnect()
+                    } else {
+                        opened = c
+                    }
+                }
+                val conn: java.net.HttpURLConnection = opened!!
+                val code = conn.responseCode
+                val stream = try { if (code >= 400) conn.errorStream else conn.inputStream } catch (e: Exception) { conn.errorStream }
+                val bytes = stream?.use { input ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(16384)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n <= 0) break
+                        val take = minOf(n, httpMaxBytes - total)
+                        if (take > 0) buf.write(chunk, 0, take)
+                        total += n
+                        if (total >= httpMaxBytes) break
+                    }
+                    buf.toByteArray()
+                } ?: ByteArray(0)
+                val contentType = conn.contentType ?: ""
+                out.put("status", code)
+                out.put("url", conn.url.toString())
+                out.put("contentType", contentType)
+                out.put("body", decodeHttpBody(bytes, contentType))
+                conn.disconnect()
+            } catch (e: Exception) {
+                out.put("status", 0)
+                out.put("error", e.message ?: e.toString())
+            }
+            postJs("if(window.__nativeHttpCb) window.__nativeHttpCb(${JSONObject.quote(id)}, ${JSONObject.quote(out.toString())});")
+        }.start()
+    }
+
+    private fun decodeHttpBody(bytes: ByteArray, contentType: String): String {
+        var cs = Regex("charset=([\\w-]+)", RegexOption.IGNORE_CASE).find(contentType)?.groupValues?.get(1)
+        if (cs == null) {
+            val head = String(bytes, 0, minOf(bytes.size, 4096), Charsets.ISO_8859_1)
+            cs = Regex("<meta[^>]+charset=[\"']?([\\w-]+)", RegexOption.IGNORE_CASE).find(head)?.groupValues?.get(1)
+        }
+        val charset = try {
+            when (cs?.lowercase()) {
+                null, "" -> Charsets.UTF_8
+                "euc-kr", "ks_c_5601-1987", "cp949" -> Charset.forName("MS949")
+                else -> Charset.forName(cs!!)
+            }
+        } catch (e: Exception) { Charsets.UTF_8 }
+        return String(bytes, charset)
+    }
+
     fun postJs(script: String) {
         if (!::webView.isInitialized) return
         webView.post {
@@ -1225,6 +1319,25 @@ class AndroidBridge(private val activity: MainActivity) {
 
     @JavascriptInterface
     fun isAndroid(): Boolean = true
+
+    /* ---------- 연재처 정보 (novel-info.js) ---------- */
+
+    /** 다른 사이트 페이지·API 요청. 결과는 window.__nativeHttpCb(id, json)으로 돌려줌 */
+    @JavascriptInterface
+    fun httpRequest(id: String, reqJson: String) = activity.startHttpRequest(id, reqJson)
+
+    /** 연재처 페이지를 기기 기본 브라우저로 열기 (http/https만) */
+    @JavascriptInterface
+    fun openExternal(url: String) {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return
+        activity.runOnUiThread {
+            try {
+                activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) {
+                Toast.makeText(activity, "브라우저를 열 수 없습니다", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     @JavascriptInterface
     fun requestFile() {
