@@ -1441,3 +1441,13 @@ body.autoscrolling .viewer-footer { opacity: 0; pointer-events: none; }
 .sync-link-meta { font-size: 0.72rem; color: var(--text-muted); }
 .sync-link-empty { padding: 18px 10px; font-size: 0.82rem; color: var(--text-muted); text-align: center; line-height: 1.6; }
 .sync-no { background: var(--accent-light); color: var(--text-color); }
+
+/* 다른 기기 책 */
+.fx-dev-busy { font-size: 0.78rem; color: var(--accent-color); padding: 4px 14px; }
+.fx-dev-actions { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.fx-lan-connect { padding: 0 0 6px; }
+.fx-lan-code { max-width: 150px; letter-spacing: 2px; }
+.fx-lan-buttons { padding: 0 14px 4px; justify-content: flex-end; display: flex; }
+.fx-rescan-btn.fx-primary { background: var(--accent-color); color: #fff; border-color: var(--accent-color); }
+.settings-check { margin-top: 2px; line-height: 1.4; }
+#fx-devices-view .fx-list { flex: 1; min-height: 0; }

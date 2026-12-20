@@ -291,10 +291,25 @@
                 <input type="password" class="settings-control" id="sync-api-key" placeholder="개인 보안 키 입력" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
               </div>
 
+              <label class="fx-check settings-check"><input type="checkbox" id="shelf-auto-enable"> 읽는 중인 책은 Gist에 자동으로 올려 두기 (최근 10권)</label>
+              <label class="fx-check settings-check"><input type="checkbox" id="shelf-delete-enable" checked> 받은 책은 Gist에서 지우기 (직접 보낸 책만)</label>
               <div class="settings-hint">
-                ※ 같은 파일(파일명 + 크기 일치)을 다른 기기에서 열면 더 최근에 읽은 위치로 이동할지 물어봅니다.
+                ※ 같은 책을 다른 기기에서 열면 더 최근에 읽은 위치로 이동할지 물어봅니다. 다른 기기에 없는 책은 파일 찾기 → 🔄 다른 기기에서 받거나(Gist), 같은 와이파이에서 PC 서재를 바로 열 수 있습니다.
               </div>
             </div>
+          </div>
+
+          <!-- PC: 폰에서 이 PC 서재 열기 (같은 와이파이) -->
+          <div class="settings-group" id="lan-serve-group" style="display:none; margin-top:20px; border-top:1px solid var(--border-color); padding-top:15px;">
+            <span class="settings-label" style="display:flex; justify-content:space-between; align-items:center;">
+              <span>📡 폰에서 이 PC 서재 열기</span>
+              <label class="switch-toggle" style="position:relative; display:inline-block; width:44px; height:22px; cursor:pointer;">
+                <input type="checkbox" id="lan-serve-enable" style="opacity:0; width:0; height:0;">
+                <span class="slider-round" style="position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0; background-color:#ccc; transition:.4s; border-radius:34px;"></span>
+              </label>
+            </span>
+            <div class="settings-hint">같은 와이파이에 있는 폰에서 이 PC의 전체 텍스트 목록을 보고, 파일을 내려받지 않고 바로 읽을 수 있습니다. 켜 둔 동안에만 열리며 연결 코드가 있어야 볼 수 있습니다.</div>
+            <div class="settings-hint" id="lan-serve-info"></div>
           </div>
 
         </section>
@@ -435,6 +450,7 @@
         <button class="fx-sheet-btn" data-act="done">✅ 완독으로 표시</button>
         <button class="fx-sheet-btn" data-act="clear">↩️ 분류 해제</button>
         <button class="fx-sheet-btn" data-act="folder">📁 파일이 있는 폴더로</button>
+        <button class="fx-sheet-btn" data-act="send">📤 다른 기기로 보내기</button>
         <button class="fx-sheet-btn fx-sheet-cancel" data-act="cancel">닫기</button>
       </div>
     </div>
@@ -456,6 +472,7 @@
       <div class="fx-tabs">
         <button class="fx-tab active" data-fx-tab="folder">📁 폴더</button>
         <button class="fx-tab" data-fx-tab="library">📚 전체 텍스트</button>
+        <button class="fx-tab" data-fx-tab="devices">🔄 다른 기기</button>
       </div>
 
       <div class="fx-perm-banner" id="fx-perm-banner" style="display:none;">
@@ -515,6 +532,54 @@
           <button class="fx-rescan-btn" id="fx-rescan-btn">다시 스캔</button>
         </div>
         <ul class="fx-list" id="fx-lib-list"></ul>
+      </div>
+
+      <!-- 다른 기기 책: Gist 로 보낸 책 / 같은 와이파이 PC 서재 -->
+      <div class="fx-view" id="fx-devices-view">
+        <div class="fx-type-chips">
+          <button class="fx-type-chip fx-dev-mode active" data-dev="shelf">📥 보낸 책 (Gist)</button>
+          <button class="fx-type-chip fx-dev-mode" data-dev="lan">📡 PC 서재 (같은 와이파이)</button>
+        </div>
+        <div class="fx-dev-busy" id="fx-dev-busy" style="display:none;"></div>
+        <div id="fx-dev-shelf">
+          <div class="fx-lib-status">
+            <span id="fx-shelf-status">불러오는 중…</span>
+            <span class="fx-dev-actions">
+              <button class="fx-rescan-btn" id="fx-shelf-send-current">📤 지금 책 보내기</button>
+              <button class="fx-rescan-btn" id="fx-shelf-refresh">새로고침</button>
+            </span>
+          </div>
+        </div>
+        <div id="fx-dev-lan" style="display:none;">
+          <div class="fx-lan-connect" id="fx-lan-connect">
+            <div class="fx-toolbar">
+              <input type="text" class="fx-input" id="fx-lan-host" placeholder="PC 주소 (예: 192.168.0.12)" autocomplete="off" spellcheck="false" aria-label="PC 주소">
+              <input type="text" class="fx-input fx-lan-code" id="fx-lan-code" placeholder="연결 코드 6자리" inputmode="numeric" maxlength="6" autocomplete="off" aria-label="연결 코드">
+            </div>
+            <div class="fx-dev-actions fx-lan-buttons">
+              <button class="fx-rescan-btn" id="fx-lan-discover">🔍 PC 찾기</button>
+              <button class="fx-rescan-btn fx-primary" id="fx-lan-connect-btn">연결</button>
+            </div>
+          </div>
+          <div id="fx-lan-tools">
+            <div class="fx-toolbar">
+              <input type="search" class="fx-input" id="fx-lan-search" placeholder="PC 서재에서 이름 검색" aria-label="PC 서재에서 이름 검색">
+              <select class="fx-select" id="fx-lan-sort" aria-label="정렬">
+                <option value="date">최근 수정순</option>
+                <option value="name">이름순</option>
+                <option value="size">크기순</option>
+              </select>
+            </div>
+            <div class="fx-lib-status">
+              <span id="fx-lan-status"></span>
+              <span class="fx-dev-actions">
+                <button class="fx-rescan-btn" id="fx-lan-refresh">새로고침</button>
+                <button class="fx-rescan-btn" id="fx-lan-change">다른 PC</button>
+              </span>
+            </div>
+          </div>
+        </div>
+        <ul class="fx-list" id="fx-dev-list"></ul>
       </div>
 
       <div class="fx-footer">
