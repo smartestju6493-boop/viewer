@@ -4630,6 +4630,244 @@ function deviceLabel() {
   return state.isAndroid ? '휴대폰' : (state.isNative ? 'PC' : '브라우저');
 }
 
+/* --- 파일 이름이 달라도 같은 책 알아보기 ---
+ * 본문 지문(fp): 앞쪽·뒤쪽 본문에서 글자·숫자만 남겨 만든 값. 이름·인코딩·띄어쓰기·줄바꿈이 달라도 같은 값
+ * 읽던 문장(anchor): 읽는 위치의 본문 40글자. 파일 크기가 다르면(인코딩 차이 등) 이 문장을 찾아 위치를 맞춤 */
+function syncNorm(t) {
+  return String(t || '').toLowerCase().replace(/[^0-9a-z\u3131-\u318e\uac00-\ud7a3\u4e00-\u9fff]+/g, '');
+}
+
+function syncHash(str) {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+async function syncFingerprint() {
+  const key = syncKeyForCurrent();
+  const f = v4CurrentFile();
+  if (!key || !f) return '';
+  if (syncState.fp && syncState.fp.key === key) return syncState.fp.value;
+  const size = f.size || 0;
+  const head = await loadTextChunk(0, 24);
+  if (!head || syncKeyForCurrent() !== key) return '';
+  let headN = syncNorm(head.paragraphs.map(p => p.text).join(''));
+  let tailN = headN;
+  if (size > 48 * 1024) {
+    const tail = await loadTextChunk(Math.max(0, size - 24 * 1024), 28);
+    if (!tail || syncKeyForCurrent() !== key) return '';
+    tailN = syncNorm(tail.paragraphs.map(p => p.text).join(''));
+  }
+  if (headN.length < 200) return ''; // 본문이 너무 짧으면 지문을 만들지 않음
+  const value = `c:${syncHash(`${headN.slice(0, 2000)}|${tailN.slice(-2000)}`)}`;
+  syncState.fp = { key, value };
+  return value;
+}
+
+/** 화면에 그려진 문단에서 읽는 위치의 본문 40글자 */
+function syncAnchorAt(offset) {
+  if (!DOM.readerContainer) return '';
+  const paras = DOM.readerContainer.getElementsByClassName('reader-para');
+  let i = 0;
+  while (i < paras.length && parseInt(paras[i].getAttribute('data-offset'), 10) < offset) i++;
+  let out = '';
+  for (; i < paras.length && out.length < 40; i++) out += syncNorm(paras[i].textContent);
+  return out.length >= 12 ? out.slice(0, 40) : '';
+}
+
+function syncEstimate(entry, localSize) {
+  if (entry.size) return Math.round((parseInt(entry.offset, 10) || 0) / entry.size * localSize);
+  return Math.round(((entry.percent || 0) / 100) * localSize);
+}
+
+/** 이 파일에서 읽던 문장을 찾아 바이트 위치를 돌려줌 (못 찾으면 null) */
+async function syncLocateAnchor(anchor, estimate, size) {
+  if (!anchor || anchor.length < 12 || !size) return null;
+  const key = syncKeyForCurrent();
+  const span = Math.min(1024 * 1024, Math.max(160 * 1024, Math.round(size * 0.05)));
+  const start = Math.max(0, estimate - span);
+  const end = Math.min(size, estimate + span);
+  const chunk = await loadTextChunk(start, Math.ceil((end - start) / 1024) + 2);
+  if (!chunk || syncKeyForCurrent() !== key) return null;
+  let norm = '';
+  const markPos = [];
+  const markOff = [];
+  chunk.paragraphs.forEach((p) => {
+    const n = syncNorm(p.text);
+    if (!n) return;
+    markPos.push(norm.length);
+    markOff.push(p.offset);
+    norm += n;
+  });
+  let best = null;
+  let idx = norm.indexOf(anchor);
+  while (idx >= 0) {
+    let lo = 0;
+    let hi = markPos.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (markPos[mid] <= idx) lo = mid; else hi = mid - 1;
+    }
+    const off = markOff[lo];
+    if (best === null || Math.abs(off - estimate) < Math.abs(best - estimate)) best = off;
+    idx = norm.indexOf(anchor, idx + 1);
+  }
+  return best;
+}
+
+/* --- 직접 연결 / 연결 기록 --- */
+function syncLinksStore() {
+  if (!state.settings.syncLinks || typeof state.settings.syncLinks !== 'object') state.settings.syncLinks = {};
+  return state.settings.syncLinks;
+}
+
+function syncGetLink(fp, nameKey) {
+  const s = syncLinksStore();
+  return (fp && s[fp]) || (nameKey && s[nameKey]) || null;
+}
+
+function syncSetLink(fp, nameKey, entry, remoteKey) {
+  const s = syncLinksStore();
+  const keys = [...new Set([remoteKey, entry.name && entry.size ? `${entry.name}|${entry.size}` : '', entry.fp].filter(Boolean))];
+  const v = { keys, name: entry.name || '', at: Date.now() };
+  if (fp) s[fp] = v;
+  if (nameKey) s[nameKey] = v;
+  const all = Object.keys(s);
+  if (all.length > 400) {
+    all.sort((a, b) => (s[a].at || 0) - (s[b].at || 0)).slice(0, all.length - 400).forEach((k) => { delete s[k]; });
+  }
+  persistSettingsQuiet();
+}
+
+function syncClearLink(fp, nameKey) {
+  const s = syncLinksStore();
+  if (fp) delete s[fp];
+  if (nameKey) delete s[nameKey];
+  persistSettingsQuiet();
+}
+
+function syncEntryId(key, e) {
+  return e.fp || (e.name && e.size ? `${e.name}|${e.size}` : key);
+}
+
+function syncRefusedList(localId) {
+  const s = state.settings.syncLinkNo;
+  return (s && typeof s === 'object' && Array.isArray(s[localId])) ? s[localId] : [];
+}
+
+function syncAddRefused(localId, id) {
+  if (!state.settings.syncLinkNo || typeof state.settings.syncLinkNo !== 'object') state.settings.syncLinkNo = {};
+  const list = syncRefusedList(localId).filter(x => x !== id);
+  list.push(id);
+  state.settings.syncLinkNo[localId] = list.slice(-20);
+  persistSettingsQuiet();
+}
+
+function syncShortName(name) {
+  const n = String(name || '').replace(/\.(txt|epub|zip)$/i, '');
+  return n.length > 28 ? `${n.slice(0, 27)}…` : n;
+}
+
+function syncNameSimilarity(a, b) {
+  const key = (n) => {
+    let k = '';
+    try { k = window.TocEngine ? window.TocEngine.seriesKey(n) : ''; } catch (e) {}
+    return syncNorm(k || String(n || '').replace(/\.[^.]+$/, ''));
+  };
+  const x = key(a);
+  const y = key(b);
+  if (!x || !y) return 0;
+  if (x === y) return 1;
+  const grams = (t) => {
+    const m = new Map();
+    for (let i = 0; i < t.length - 1; i++) {
+      const g = t.slice(i, i + 2);
+      m.set(g, (m.get(g) || 0) + 1);
+    }
+    return m;
+  };
+  const gx = grams(x);
+  const gy = grams(y);
+  let inter = 0;
+  gx.forEach((c, g) => { inter += Math.min(c, gy.get(g) || 0); });
+  const total = Math.max(1, x.length - 1 + y.length - 1);
+  return (2 * inter) / total;
+}
+
+/** 이름에 '1-500', '501~1000' 같은 화 범위가 있고 서로 겹치지 않으면 다른 권으로 봄 */
+function syncRangesConflict(a, b) {
+  const r = (n) => {
+    const m = String(n || '').match(/(\d{1,5})\s*[-~]\s*(\d{1,5})/);
+    return m ? [parseInt(m[1], 10), parseInt(m[2], 10)] : null;
+  };
+  const x = r(a);
+  const y = r(b);
+  if (!x || !y) return false;
+  return x[1] < y[0] || y[1] < x[0];
+}
+
+/**
+ * Gist 기록에서 이 파일의 기록 찾기
+ * 1) 본문 지문 / 이름 / 직접 연결한 기록  2) 이름이 비슷하거나 크기가 같은 기록은 읽던 문장으로 확인해 자동 연결
+ * 3) 확인할 수 없으면 '같은 작품인가요?' 제안
+ */
+async function syncFindRemote(all, fp, nameKey, f) {
+  const hits = [];
+  const add = (k, how) => {
+    const e = all[k];
+    if (e && e.offset !== undefined) hits.push({ key: k, entry: e, how });
+  };
+  if (fp) add(fp, 'same');
+  add(nameKey, 'same');
+  const link = syncGetLink(fp, nameKey);
+  if (link) (link.keys || []).forEach(k => add(k, 'linked'));
+  if (fp) Object.keys(all).forEach((k) => { if (all[k] && all[k].fp === fp) add(k, 'same'); });
+  if (hits.length) {
+    hits.sort((a, b) => (b.entry.timestamp || 0) - (a.entry.timestamp || 0));
+    return { hit: hits[0] };
+  }
+
+  const localId = fp || nameKey;
+  const refused = syncRefusedList(localId);
+  const seen = new Set();
+  const cands = [];
+  Object.keys(all).forEach((k) => {
+    const e = all[k];
+    if (!e || e.offset === undefined || !e.name) return;
+    const id = syncEntryId(k, e);
+    if (seen.has(id)) return;
+    seen.add(id);
+    if (refused.includes(id) || syncRangesConflict(f.name, e.name)) return;
+    const sim = syncNameSimilarity(f.name, e.name);
+    const sameSize = !!e.size && e.size === f.size && f.size > 100 * 1024;
+    if (sameSize || sim >= 0.6) cands.push({ key: k, entry: e, id, score: (sameSize ? 1.5 : 0) + sim });
+  });
+  cands.sort((a, b) => b.score - a.score || (b.entry.timestamp || 0) - (a.entry.timestamp || 0));
+
+  let suggest = null;
+  for (const c of cands.slice(0, 3)) {
+    const anchor = c.entry.anchor || '';
+    if (anchor.length >= 24) {
+      const off = await syncLocateAnchor(anchor, syncEstimate(c.entry, f.size), f.size);
+      if (syncKeyForCurrent() !== nameKey) return {};
+      if (off !== null) {
+        syncSetLink(fp, nameKey, c.entry, c.key);
+        return { hit: Object.assign({}, c, { how: 'auto', mapped: off }) };
+      }
+      continue; // 읽던 문장이 이 파일에 없음 → 다른 책 (예: 다른 권)
+    }
+    if (!suggest) suggest = c; // 예전 버전 기록이라 확인할 문장이 없으면 물어봄
+  }
+  return suggest ? { suggest } : {};
+}
+
 function setSyncStatus(text) {
   syncState.lastInfo = text;
   const el = document.getElementById('sync-status');
@@ -4694,15 +4932,20 @@ async function gistReadAll(retry = true) {
   }
 }
 
-async function gistWriteEntry(key, entry) {
+async function gistWriteEntries(keys, entry) {
   const all = await gistReadAll();
-  const prev = all[key];
-  if (prev && prev.timestamp > entry.timestamp) return all;
-  all[key] = entry;
-  // 최근 300개 파일만 유지
-  const keys = Object.keys(all);
-  if (keys.length > 300) {
-    keys.sort((a, b) => (all[b].timestamp || 0) - (all[a].timestamp || 0)).slice(300).forEach(k => delete all[k]);
+  let changed = false;
+  keys.forEach((key) => {
+    const prev = all[key];
+    if (prev && prev.timestamp > entry.timestamp) return;
+    all[key] = entry;
+    changed = true;
+  });
+  if (!changed) return all;
+  // 최근 600개 기록만 유지 (책 하나에 열쇠가 2~3개)
+  const list = Object.keys(all);
+  if (list.length > 600) {
+    list.sort((a, b) => (all[b].timestamp || 0) - (all[a].timestamp || 0)).slice(600).forEach(k => delete all[k]);
   }
   await gistApi('PATCH', `/gists/${state.settings.syncGistId}`, { files: { [GIST_FILE]: { content: JSON.stringify(all) } } });
   return all;
@@ -4719,14 +4962,14 @@ function currentRecentRecord() {
   return getRecentFilesList().find(r => r && r.key === state.fileKey) || null;
 }
 
-function currentSyncEntry() {
+function currentSyncEntry(fp) {
   const f = v4CurrentFile();
   if (!f) return null;
   const rec = currentRecentRecord();
   const readAt = rec && rec.readAt ? rec.readAt : 0;
   if (!readAt) return null; // 아직 읽은 적 없음 (열기만 함) → 올리지 않음
   const offset = rec && typeof rec.offset === 'number' ? rec.offset : (state.currentOffset || 0);
-  return {
+  const entry = {
     name: f.name,
     size: f.size,
     offset,
@@ -4735,6 +4978,19 @@ function currentSyncEntry() {
     device: deviceLabel(),
     timestamp: readAt
   };
+  if (fp) entry.fp = fp;
+  const anchor = syncAnchorAt(offset);
+  if (anchor) entry.anchor = anchor;
+  return entry;
+}
+
+/** 이 파일의 기록을 쓸 열쇠들: 본문 지문, 이름|크기(예전 버전 호환), 직접 연결한 다른 기기 기록 */
+function syncWriteKeys(fp) {
+  const nameKey = syncKeyForCurrent();
+  const keys = new Set([fp, nameKey].filter(Boolean));
+  const link = syncGetLink(fp, nameKey);
+  if (link) (link.keys || []).forEach(k => keys.add(k));
+  return [...keys];
 }
 
 // 진행도 업로드 (Gist 는 20초에 한 번으로 제한)
@@ -4769,12 +5025,16 @@ async function syncUploadProgress(force = false) {
   syncState.busy = true;
   syncState.lastUpload = Date.now();
   try {
-    const entry = currentSyncEntry();
     const curKey = syncKeyForCurrent();
+    let fp = '';
+    try { fp = await syncFingerprint(); } catch (e) {}
+    if (syncKeyForCurrent() !== curKey) return; // 지문 만드는 사이 다른 파일을 연 경우
+    const entry = currentSyncEntry(fp);
     if (entry && curKey && entry.timestamp > (syncState.uploaded[curKey] || 0)) {
-      const all = await gistWriteEntry(curKey, entry);
+      const keys = syncWriteKeys(fp);
+      const all = await gistWriteEntries(keys, entry);
       syncState.uploaded[curKey] = entry.timestamp;
-      const mine = all[curKey];
+      const mine = all[keys[0]];
       setSyncStatus(mine && mine.timestamp > entry.timestamp
         ? `다른 기기 기록이 더 최신 · ${fxTime(Date.now())}`
         : `올림 ${entry.percent}% · ${fxTime(Date.now())}`);
@@ -4787,14 +5047,17 @@ async function syncUploadProgress(force = false) {
 }
 
 // 다른 기기에서 더 최근에 읽은 위치가 있으면 이동 제안
+/** 결과: 'banner' 이동 제안 / 'suggest' 연결 제안 / 'same' 같은 위치 / 'older' 이 기기가 더 최신 / 'none' 기록 없음 / 'error' */
 async function checkSyncProgress() {
-  if (!syncActive()) return;
+  if (!syncActive()) return 'none';
   const key = syncKeyForCurrent();
-  if (!key) return;
+  if (!key) return 'none';
   const s = state.settings;
   syncState.lastCheck = Date.now();
   syncState.checkingKey = key;
   let remote = null;
+  let hit = null;
+  let fp = '';
   try {
     if ((s.syncProvider || 'gist') === 'server') {
       const headers = {};
@@ -4805,30 +5068,90 @@ async function checkSyncProgress() {
       if (res.ok) remote = await res.json();
     } else {
       const all = await gistReadAll();
-      remote = all[key] || null;
-      setSyncStatus(`확인 ${fxTime(Date.now())} · ${Object.keys(all).length}개 파일`);
+      try { fp = await syncFingerprint(); } catch (e) {}
+      if (syncKeyForCurrent() !== key) return 'none';
+      const f = v4CurrentFile();
+      const found = await syncFindRemote(all, fp, key, f);
+      setSyncStatus(`확인 ${fxTime(Date.now())} · ${Object.keys(all).length}개 기록`);
+      if (found.suggest) {
+        if (syncKeyForCurrent() === key) showSyncLinkPrompt(key, fp, found.suggest);
+        return 'suggest';
+      }
+      hit = found.hit || null;
+      remote = hit ? hit.entry : null;
     }
   } catch (e) {
     setSyncStatus(`동기화 실패: ${e.message}`);
-    return;
+    return 'error';
   } finally {
     if (syncState.checkingKey === key) syncState.checkingKey = '';
   }
-  if (!remote || remote.offset === undefined) return;
-  if (syncKeyForCurrent() !== key) return; // 그 사이 다른 파일을 연 경우
+  if (!remote || remote.offset === undefined) return 'none';
+  if (syncKeyForCurrent() !== key) return 'none'; // 그 사이 다른 파일을 연 경우
 
-  const remoteOffset = parseInt(remote.offset, 10) || 0;
+  const f = v4CurrentFile();
   const remoteTime = remote.timestamp || 0;
   const rec = currentRecentRecord();
   const localTime = rec && rec.readAt ? rec.readAt : 0;
-  if (Math.abs(remoteOffset - (state.currentOffset || 0)) <= 200) return;
-  if (remoteTime <= localTime) return;
-  if (syncState.dismissed[key] === remoteTime) return;
+  if (remoteTime <= localTime) return 'older';
 
-  showSyncBanner(key, remote, remoteOffset, remoteTime);
+  // 같은 파일(크기까지 같음)이면 위치 그대로, 아니면 읽던 문장을 찾아 위치를 맞춤
+  let remoteOffset = parseInt(remote.offset, 10) || 0;
+  let approx = false;
+  const isGist = (s.syncProvider || 'gist') === 'gist';
+  const sameBytes = !isGist || (remote.size === f.size && (!remote.fp || !fp || remote.fp === fp));
+  if (hit && hit.mapped !== undefined) {
+    remoteOffset = hit.mapped;
+  } else if (!sameBytes) {
+    const est = syncEstimate(remote, f.size);
+    let off = null;
+    if (remote.anchor) off = await syncLocateAnchor(remote.anchor, est, f.size);
+    if (syncKeyForCurrent() !== key) return 'none';
+    if (off === null) approx = true;
+    remoteOffset = off === null ? est : off;
+  }
+
+  if (Math.abs(remoteOffset - (state.currentOffset || 0)) <= 200) return 'same';
+  if (syncState.dismissed[key] === remoteTime) return 'older';
+
+  const otherName = remote.name && remote.name !== f.name ? remote.name : '';
+  showSyncBanner(key, remote, remoteOffset, remoteTime, { otherName, approx });
+  return 'banner';
 }
 
-function showSyncBanner(key, remote, remoteOffset, remoteTime) {
+/** 이름이 비슷한 다른 기기 기록이 있지만 같은 책인지 확인할 수 없을 때 */
+function showSyncLinkPrompt(key, fp, cand) {
+  let banner = document.getElementById('sync-banner');
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = 'sync-banner';
+    banner.className = 'sync-banner';
+    document.body.appendChild(banner);
+  }
+  const e = cand.entry;
+  const who = e.device && e.device !== deviceLabel() ? e.device : '다른 기기';
+  const pct = typeof e.percent === 'number' ? `${e.percent}%` : '';
+  banner.innerHTML = `<div class="sync-banner-text">🔗 <b>${escapeHTML(who)}</b>에서 읽은 파일이 지금 파일과 같은 작품인가요?<div class="sync-banner-sub">「${escapeHTML(syncShortName(e.name))}」${pct ? ` · ${pct}` : ''} · ${fxRelTime(e.timestamp || 0)}</div></div>
+    <div class="sync-banner-actions"><button class="sync-go">연결</button><button class="sync-no">아니요</button></div>`;
+  banner.classList.add('show');
+  clearTimeout(banner._t);
+  banner._t = setTimeout(() => banner.classList.remove('show'), 20000);
+  banner.querySelector('.sync-go').onclick = async () => {
+    banner.classList.remove('show');
+    if (syncKeyForCurrent() !== key) return;
+    syncSetLink(fp, key, e, cand.key);
+    syncState.dismissed = {};
+    const r = await checkSyncProgress();
+    if (r !== 'banner') showToast(r === 'older' || r === 'same' ? '연결했습니다. 이 기기 위치가 최신이라 그대로 둡니다.' : '연결했습니다.');
+    syncUploadProgress(true);
+  };
+  banner.querySelector('.sync-no').onclick = () => {
+    syncAddRefused(fp || key, cand.id);
+    banner.classList.remove('show');
+  };
+}
+
+function showSyncBanner(key, remote, remoteOffset, remoteTime, opts = {}) {
   let banner = document.getElementById('sync-banner');
   if (!banner) {
     banner = document.createElement('div');
@@ -4845,7 +5168,9 @@ function showSyncBanner(key, remote, remoteOffset, remoteTime) {
     const i = tocIndexForOffset(remoteOffset);
     if (i >= 0) chap = ` (${tocState.entries[i].title})`;
   }
-  banner.innerHTML = `<div class="sync-banner-text">${icon} <b>${escapeHTML(who)}</b>에서 <b>${pct}%</b>${escapeHTML(chap)}까지 읽었어요 · ${fxRelTime(remoteTime)}</div>
+  const named = opts.otherName ? `<div class="sync-banner-sub">이름이 다른 파일: 「${escapeHTML(syncShortName(opts.otherName))}」</div>` : '';
+  const about = opts.approx ? '약 ' : '';
+  banner.innerHTML = `<div class="sync-banner-text">${icon} <b>${escapeHTML(who)}</b>에서 <b>${about}${pct}%</b>${escapeHTML(chap)}까지 읽었어요 · ${fxRelTime(remoteTime)}${named}</div>
     <div class="sync-banner-actions"><button class="sync-go">이동</button><button class="sync-no">무시</button></div>`;
   banner.classList.add('show');
   clearTimeout(banner._t);
@@ -4859,6 +5184,85 @@ function showSyncBanner(key, remote, remoteOffset, remoteTime) {
   banner.querySelector('.sync-no').onclick = () => {
     syncState.dismissed[key] = remoteTime;
     banner.classList.remove('show');
+  };
+}
+
+/** 설정 → '다른 기기 기록과 연결': Gist 에 있는 기록 중 하나를 골라 지금 파일과 연결 */
+async function openSyncLinkSheet() {
+  const f = v4CurrentFile();
+  if (!f) { showToast('먼저 파일을 열어 주세요.'); return; }
+  if (!syncActive() || (state.settings.syncProvider || 'gist') !== 'gist') { showToast('Gist 동기화를 켠 뒤 사용할 수 있습니다.'); return; }
+  const key = syncKeyForCurrent();
+  setSyncStatus('기록 불러오는 중…');
+  let all;
+  let fp = '';
+  try {
+    all = await gistReadAll();
+    fp = await syncFingerprint();
+  } catch (e) {
+    setSyncStatus(`동기화 실패: ${e.message}`);
+    return;
+  }
+  if (syncKeyForCurrent() !== key) return;
+  setSyncStatus(`확인 ${fxTime(Date.now())} · ${Object.keys(all).length}개 기록`);
+  const link = syncGetLink(fp, key);
+  const own = new Set([key, fp].filter(Boolean));
+  const seen = new Set();
+  const items = [];
+  Object.keys(all)
+    .sort((a, b) => (all[b].timestamp || 0) - (all[a].timestamp || 0))
+    .forEach((k) => {
+      const e = all[k];
+      if (!e || e.offset === undefined || !e.name) return;
+      if (own.has(k) || (fp && e.fp === fp)) return; // 지금 파일 자신의 기록
+      const id = syncEntryId(k, e);
+      if (seen.has(id)) return;
+      seen.add(id);
+      items.push({ key: k, entry: e, id, linked: !!(link && (link.keys || []).includes(k)) });
+    });
+
+  let sheet = document.getElementById('sync-link-sheet');
+  if (!sheet) {
+    sheet = document.createElement('div');
+    sheet.id = 'sync-link-sheet';
+    sheet.className = 'fx-sheet-backdrop';
+    document.body.appendChild(sheet);
+  }
+  const rows = items.slice(0, 60).map((it, i) => {
+    const e = it.entry;
+    const pct = typeof e.percent === 'number' ? `${e.percent}%` : '';
+    const meta = [e.device || '', pct, fxRelTime(e.timestamp || 0)].filter(Boolean).join(' · ');
+    return `<button class="fx-sheet-btn sync-link-item${it.linked ? ' linked' : ''}" data-i="${i}">
+      <span class="sync-link-name">${it.linked ? '✓ ' : ''}${escapeHTML(syncShortName(e.name))}</span>
+      <span class="sync-link-meta">${escapeHTML(meta)}</span></button>`;
+  }).join('');
+  sheet.innerHTML = `<div class="fx-sheet sync-link-sheet">
+    <div class="fx-sheet-title">같은 책 고르기 · 지금 파일 「${escapeHTML(syncShortName(f.name))}」
+      <div class="sync-link-help">고르면 두 파일의 읽은 위치가 이어집니다. 파일 크기가 다르면 읽던 문장을 찾아 위치를 맞춥니다.</div></div>
+    <div class="sync-link-list">${rows || '<div class="sync-link-empty">연결할 다른 기기 기록이 없습니다.<br>다른 기기에서 그 파일을 열어 조금 읽은 뒤 다시 시도해 주세요.</div>'}</div>
+    ${link ? '<button class="fx-sheet-btn sync-link-unlink">연결 끊기</button>' : ''}
+    <button class="fx-sheet-btn fx-sheet-cancel">닫기</button>
+  </div>`;
+  sheet.classList.add('show');
+  const close = () => sheet.classList.remove('show');
+  sheet.onclick = async (ev) => {
+    if (ev.target === sheet || ev.target.closest('.fx-sheet-cancel')) { close(); return; }
+    if (ev.target.closest('.sync-link-unlink')) {
+      syncClearLink(fp, key);
+      close();
+      showToast('연결을 끊었습니다.');
+      return;
+    }
+    const btn = ev.target.closest('.sync-link-item');
+    if (!btn) return;
+    const it = items[parseInt(btn.getAttribute('data-i'), 10)];
+    close();
+    if (!it || syncKeyForCurrent() !== key) return;
+    syncSetLink(fp, key, it.entry, it.key);
+    syncState.dismissed = {};
+    const r = await checkSyncProgress();
+    if (r !== 'banner') showToast(r === 'older' || r === 'same' ? '연결했습니다. 이 기기 위치가 최신이라 그대로 둡니다.' : '연결했습니다.');
+    syncUploadProgress(true);
   };
 }
 
@@ -4887,6 +5291,11 @@ function initSyncUI() {
   const provider = document.getElementById('sync-provider');
   const token = document.getElementById('sync-gist-token');
   const now = document.getElementById('sync-now-btn');
+  const linkBtn = document.getElementById('sync-link-btn');
+  if (linkBtn) linkBtn.addEventListener('click', () => {
+    if (!state.settings.syncEnable) { showToast('먼저 동기화를 켜 주세요.'); return; }
+    openSyncLinkSheet();
+  });
   if (provider) provider.addEventListener('change', () => {
     state.settings.syncProvider = provider.value;
     persistSettingsQuiet();

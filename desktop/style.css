@@ -1428,7 +1428,16 @@ body.autoscrolling .viewer-footer { opacity: 0; pointer-events: none; }
 }
 .sync-banner.show { transform: translate(-50%, 0); opacity: 1; pointer-events: auto; }
 .sync-banner-text { flex: 1; font-size: 0.85rem; line-height: 1.45; }
+.sync-banner-sub { font-size: 0.74rem; color: var(--text-muted); margin-top: 2px; word-break: break-all; }
 .sync-banner-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .sync-banner-actions button { border: none; border-radius: 8px; padding: 8px 12px; font-size: 0.82rem; font-weight: 700; cursor: pointer; }
 .sync-go { background: var(--accent-color); color: #fff; }
+.sync-link-sheet { max-height: 80vh; }
+.sync-link-help { font-size: 0.72rem; font-weight: 400; color: var(--text-muted); margin-top: 4px; }
+.sync-link-list { overflow-y: auto; min-height: 0; flex: 1; }
+.sync-link-item { display: flex; flex-direction: column; gap: 2px; width: 100%; }
+.sync-link-item.linked .sync-link-name { color: var(--accent-color); font-weight: 700; }
+.sync-link-name { font-size: 0.9rem; word-break: break-all; }
+.sync-link-meta { font-size: 0.72rem; color: var(--text-muted); }
+.sync-link-empty { padding: 18px 10px; font-size: 0.82rem; color: var(--text-muted); text-align: center; line-height: 1.6; }
 .sync-no { background: var(--accent-light); color: var(--text-color); }
