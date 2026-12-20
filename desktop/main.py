@@ -24,6 +24,92 @@ class API:
         # 검색 세대 번호: 새 검색/취소 시 증가시켜 이전 검색 스레드를 중단
         self._search_gen = 0
 
+    # ---------------- 연재처 정보 (novel-info.js) ----------------
+
+    _HTTP_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                '(KHTML, like Gecko) Chrome/131.0 Safari/537.36')
+    _HTTP_MAX = 2_500_000
+
+    def http_request(self, req):
+        """연재처 페이지·검색 API 요청. 웹뷰 fetch로는 다른 사이트를 읽을 수 없어 파이썬에서 보낸다."""
+        import urllib.request
+        import urllib.error
+        import gzip
+        import zlib
+        try:
+            req = req or {}
+            url = str(req.get('url') or '')
+            if not url.startswith(('http://', 'https://')):
+                return {'status': 0, 'error': 'http(s) 주소만 열 수 있습니다'}
+            method = str(req.get('method') or 'GET').upper()
+            headers = {'User-Agent': self._HTTP_UA, 'Accept-Encoding': 'gzip, deflate'}
+            for k, v in (req.get('headers') or {}).items():
+                headers[str(k)] = str(v)
+            body = req.get('body')
+            data = body.encode('utf-8') if isinstance(body, str) and body and method != 'GET' else None
+            timeout = max(5, int(req.get('timeout') or 30000) / 1000)
+            r = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                resp = urllib.request.urlopen(r, timeout=timeout)
+                status = resp.status
+            except urllib.error.HTTPError as e:
+                resp = e
+                status = e.code
+            raw = resp.read(self._HTTP_MAX)
+            enc = (resp.headers.get('Content-Encoding') or '').lower()
+            try:
+                if enc == 'gzip':
+                    raw = gzip.decompress(raw)
+                elif enc == 'deflate':
+                    raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+            except Exception:
+                pass
+            ctype = resp.headers.get('Content-Type') or ''
+            m = re.search(r'charset=([\w-]+)', ctype, re.I)
+            cs = m.group(1) if m else None
+            if not cs:
+                m = re.search(rb'<meta[^>]+charset=["\']?([\w-]+)', raw[:4096], re.I)
+                cs = m.group(1).decode('ascii', 'ignore') if m else 'utf-8'
+            if cs.lower() in ('euc-kr', 'ks_c_5601-1987', 'cp949'):
+                cs = 'cp949'
+            try:
+                text = raw.decode(cs, errors='replace')
+            except LookupError:
+                text = raw.decode('utf-8', errors='replace')
+            final_url = resp.geturl() if hasattr(resp, 'geturl') else url
+            return {'status': status, 'url': final_url, 'contentType': ctype, 'body': text}
+        except Exception as e:
+            return {'status': 0, 'error': str(e)}
+
+    def open_external(self, url):
+        """연재처 페이지를 기본 브라우저로 연다 (http/https만)."""
+        import webbrowser
+        if isinstance(url, str) and url.startswith(('http://', 'https://')):
+            webbrowser.open(url)
+            return True
+        return False
+
+    def _novel_info_path(self):
+        return os.path.join(os.path.expanduser('~'), '.large_text_viewer_novelinfo.json')
+
+    def load_novel_info(self):
+        try:
+            with open(self._novel_info_path(), 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def save_novel_info(self, data):
+        try:
+            tmp = self._novel_info_path() + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, self._novel_info_path())
+            return True
+        except Exception as e:
+            print('연재처 정보 저장 실패:', e)
+            return False
+
     @staticmethod
     def _py_encoding(encoding):
         """JS 쪽 인코딩 이름을 파이썬 코덱으로 변환합니다.
