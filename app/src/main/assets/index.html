@@ -275,9 +275,11 @@
                 <input type="password" class="settings-control" id="sync-gist-token" placeholder="ghp_... 또는 github_pat_..." autocomplete="off" style="font-size:0.8rem; padding:8px; color:var(--text-color); background:var(--card-bg);">
                 <div class="settings-hint">
                   GitHub → Settings → Developer settings → Personal access tokens → Tokens (classic) 에서 <b>gist</b> 권한만 체크해 만든 토큰을 폰과 PC에 똑같이 입력하세요. 읽은 위치는 비공개 Gist 하나에 저장됩니다.
+                  파일 이름이 달라도 본문이 같으면 자동으로 이어집니다. 그래도 안 이어지면 파일을 연 상태에서 <b>다른 기기 기록과 연결</b>로 직접 고르세요.
                 </div>
-                <div style="display:flex; gap:8px; align-items:center;">
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
                   <button class="toc-small-btn" id="sync-now-btn">지금 동기화</button>
+                  <button class="toc-small-btn" id="sync-link-btn">다른 기기 기록과 연결</button>
                   <span class="settings-hint" id="sync-status" style="margin:0;"></span>
                 </div>
               </div>
