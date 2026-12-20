@@ -9,6 +9,10 @@ import re
 import html
 import hashlib
 import urllib.parse
+import socket
+import secrets
+import time
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import xml.etree.ElementTree as ET
 
 class API:
@@ -23,6 +27,11 @@ class API:
         self._scan_cancel = False
         # 검색 세대 번호: 새 검색/취소 시 증가시켜 이전 검색 스레드를 중단
         self._search_gen = 0
+        # 같은 와이파이에서 폰이 이 PC 서재를 여는 서버
+        self.lan_path = os.path.join(os.path.expanduser('~'), '.large_text_viewer_lan.json')
+        self._lan_http = None
+        self._lan_udp_stop = None
+        self._lan_lock = threading.Lock()
 
     @staticmethod
     def _py_encoding(encoding):
@@ -916,9 +925,7 @@ class API:
         return True
 
     def _search_thread_proc(self, file_path, query, case_sensitive, encoding, gen):
-        """검색 전용 백그라운드 스레드 함수.
-        줄 단위로 끊어 디코딩하므로 1MB 경계에 걸친 단어도 놓치지 않고,
-        바이트 오프셋은 직전 매치부터 누적 계산해 정확하고 빠릅니다."""
+        """검색 전용 백그라운드 스레드 함수 (결과는 화면으로 바로 보냄)"""
         active_window = webview.active_window()
         if not active_window:
             return
@@ -927,6 +934,25 @@ class API:
             if gen == self._search_gen:
                 active_window.evaluate_js(cmd)
 
+        try:
+            limit_reached = self._search_core(
+                file_path, query, case_sensitive, encoding,
+                alive=lambda: gen == self._search_gen,
+                emit_results=lambda items: js(f"window.onPythonSearchResults({json.dumps(items)});"),
+                emit_progress=lambda pct: js(f"window.onPythonSearchProgress({pct});"),
+            )
+            if gen != self._search_gen:
+                return
+            if limit_reached:
+                js(f"window.onPythonSearchLimit && window.onPythonSearchLimit({3000});")
+            js("window.onPythonSearchDone();")
+        except Exception as e:
+            js(f"window.onPythonSearchError({json.dumps(str(e))});")
+
+    def _search_core(self, file_path, query, case_sensitive, encoding, alive, emit_results, emit_progress=None):
+        """파일 전체에서 검색어를 찾습니다. 화면 검색과 폰(같은 와이파이) 요청이 함께 씁니다.
+        줄 단위로 끊어 디코딩하므로 1MB 경계에 걸친 단어도 놓치지 않고,
+        바이트 오프셋은 직전 매치부터 누적 계산해 정확하고 빠릅니다. 반환: 상한(3000개) 도달 여부"""
         actual_path = self._get_epub_cache_path(file_path)
         if file_path.lower().endswith('.epub'):
             encoding = 'utf-8'
@@ -938,8 +964,7 @@ class API:
 
         file_size = os.path.getsize(actual_path)
         if file_size <= 0:
-            js(f"window.onPythonSearchError({json.dumps('파일을 읽을 수 없습니다.')});")
-            return
+            raise ValueError('파일을 읽을 수 없습니다.')
 
         max_results = 3000
         chunk_size = 1024 * 1024
@@ -951,7 +976,7 @@ class API:
         def flush():
             nonlocal pending
             if pending:
-                js(f"window.onPythonSearchResults({json.dumps(pending)});")
+                emit_results(pending)
                 pending = []
 
         def search_segment(data, abs_start, report_limit=None):
@@ -965,7 +990,7 @@ class API:
             prev_idx = 0
             prev_byte = 0
             while idx != -1:
-                if gen != self._search_gen:
+                if not alive():
                     return False
                 prev_byte += len(text[prev_idx:idx].encode(codec, errors='replace'))
                 prev_idx = idx
@@ -1000,59 +1025,52 @@ class API:
             pos = buf.rfind(b'\n')
             return pos + 1 if pos != -1 else -1
 
-        try:
-            limit_reached = False
-            work = bytearray()
-            work_abs = 0
-            read_total = 0
-            with open(actual_path, 'rb') as f:
-                while True:
-                    if gen != self._search_gen:
-                        return
-                    block = f.read(chunk_size)
-                    if not block:
+        limit_reached = False
+        work = bytearray()
+        work_abs = 0
+        read_total = 0
+        with open(actual_path, 'rb') as f:
+            while True:
+                if not alive():
+                    return False
+                block = f.read(chunk_size)
+                if not block:
+                    break
+                work += block
+                read_total += len(block)
+
+                cut = last_line_boundary(work)
+                search_len = cut
+                report_limit = None
+                if cut <= 0 and len(work) >= chunk_size * 4:
+                    # 줄바꿈 없는 거대한 줄: 검색어 길이만큼 겹치게 남기고 자름
+                    keep = len(work) - (len(query.encode(codec, errors='replace')) * 2 + 4)
+                    if is_utf16:
+                        keep -= keep % 2
+                    else:
+                        while keep > 0 and (work[keep] & 0x80):
+                            keep -= 1
+                    if keep > 0:
+                        cut = keep
+                        search_len = len(work)
+                        report_limit = keep
+                if cut > 0:
+                    if not search_segment(bytes(work[:search_len]), work_abs, report_limit):
+                        limit_reached = state['total'] >= max_results
                         break
-                    work += block
-                    read_total += len(block)
+                    del work[:cut]
+                    work_abs += cut
 
-                    cut = last_line_boundary(work)
-                    search_len = cut
-                    report_limit = None
-                    if cut <= 0 and len(work) >= chunk_size * 4:
-                        # 줄바꿈 없는 거대한 줄: 검색어 길이만큼 겹치게 남기고 자름
-                        keep = len(work) - (len(query.encode(codec, errors='replace')) * 2 + 4)
-                        if is_utf16:
-                            keep -= keep % 2
-                        else:
-                            while keep > 0 and (work[keep] & 0x80):
-                                keep -= 1
-                        if keep > 0:
-                            cut = keep
-                            search_len = len(work)
-                            report_limit = keep
-                    if cut > 0:
-                        if not search_segment(bytes(work[:search_len]), work_abs, report_limit):
-                            limit_reached = state['total'] >= max_results
-                            break
-                        del work[:cut]
-                        work_abs += cut
+                if emit_progress:
+                    emit_progress(min(100, int(read_total * 100 / file_size)))
 
-                    percent = min(100, int(read_total * 100 / file_size))
-                    js(f"window.onPythonSearchProgress({percent});")
+            if not limit_reached and work and alive():
+                search_segment(bytes(work), work_abs)
+                limit_reached = state['total'] >= max_results
 
-                if not limit_reached and work and gen == self._search_gen:
-                    search_segment(bytes(work), work_abs)
-                    limit_reached = state['total'] >= max_results
-
-            if gen != self._search_gen:
-                return
+        if alive():
             flush()
-            if limit_reached:
-                js(f"window.onPythonSearchLimit && window.onPythonSearchLimit({max_results});")
-            js("window.onPythonSearchDone();")
-
-        except Exception as e:
-            js(f"window.onPythonSearchError({json.dumps(str(e))});")
+        return limit_reached
 
     # ------------------------------------------------------------------
     # 목차(화/장) 자동 생성
@@ -1074,10 +1092,25 @@ class API:
                 active_window.evaluate_js(cmd)
 
         try:
-            regex = re.compile(pattern, re.M | re.I)
+            entries, truncated = self._toc_core(
+                file_path, encoding, pattern,
+                alive=lambda: gen == self._toc_gen,
+                emit_progress=lambda pct: js(f"window.onTocProgress && window.onTocProgress({pct});"),
+            )
         except re.error as e:
             js(f"window.onTocError && window.onTocError({json.dumps('목차 패턴이 올바르지 않습니다: ' + str(e))});")
             return
+        except Exception as e:
+            js(f"window.onTocError && window.onTocError({json.dumps(str(e))});")
+            return
+        if gen != self._toc_gen:
+            return
+        js(f"window.onTocResult && window.onTocResult({json.dumps(entries, ensure_ascii=False)}, {'true' if truncated else 'false'});")
+
+    def _toc_core(self, file_path, encoding, pattern, alive, emit_progress=None):
+        """목차 후보 줄을 찾습니다. 화면과 폰(같은 와이파이) 요청이 함께 씁니다. 반환: (항목, 잘림 여부)"""
+        import time
+        regex = re.compile(pattern, re.M | re.I)
 
         actual_path = self._get_epub_cache_path(file_path)
         if file_path.lower().endswith('.epub'):
@@ -1098,7 +1131,7 @@ class API:
             prev_idx = 0
             prev_byte = 0
             for m in regex.finditer(text):
-                if gen != self._toc_gen:
+                if not alive():
                     return False
                 idx = m.start()
                 line_end = text.find('\n', idx)
@@ -1127,44 +1160,38 @@ class API:
             pos = buf.rfind(b'\n')
             return pos + 1 if pos != -1 else -1
 
-        try:
-            import time
-            truncated = False
-            chunk_size = 1024 * 1024
-            work = bytearray()
-            work_abs = 0
-            read_total = 0
-            last_progress = 0.0
-            with open(actual_path, 'rb') as f:
-                while True:
-                    if gen != self._toc_gen:
-                        return
-                    block = f.read(chunk_size)
-                    if not block:
+        truncated = False
+        chunk_size = 1024 * 1024
+        work = bytearray()
+        work_abs = 0
+        read_total = 0
+        last_progress = 0.0
+        with open(actual_path, 'rb') as f:
+            while True:
+                if not alive():
+                    return entries, truncated
+                block = f.read(chunk_size)
+                if not block:
+                    break
+                work += block
+                read_total += len(block)
+                cut = last_line_boundary(work)
+                if cut <= 0 and len(work) >= chunk_size * 4:
+                    cut = len(work) - (len(work) % 2)
+                if cut > 0:
+                    if not scan_segment(bytes(work[:cut]), work_abs):
+                        truncated = len(entries) >= max_entries
                         break
-                    work += block
-                    read_total += len(block)
-                    cut = last_line_boundary(work)
-                    if cut <= 0 and len(work) >= chunk_size * 4:
-                        cut = len(work) - (len(work) % 2)
-                    if cut > 0:
-                        if not scan_segment(bytes(work[:cut]), work_abs):
-                            truncated = len(entries) >= max_entries
-                            break
-                        del work[:cut]
-                        work_abs += cut
-                    now = time.time()
-                    if now - last_progress > 0.2:
-                        last_progress = now
-                        js(f"window.onTocProgress && window.onTocProgress({min(100, int(read_total * 100 / file_size))});")
-                if not truncated and work and gen == self._toc_gen:
-                    scan_segment(bytes(work), work_abs)
-                    truncated = len(entries) >= max_entries
-            if gen != self._toc_gen:
-                return
-            js(f"window.onTocResult && window.onTocResult({json.dumps(entries, ensure_ascii=False)}, {'true' if truncated else 'false'});")
-        except Exception as e:
-            js(f"window.onTocError && window.onTocError({json.dumps(str(e))});")
+                    del work[:cut]
+                    work_abs += cut
+                now = time.time()
+                if emit_progress and now - last_progress > 0.2:
+                    last_progress = now
+                    emit_progress(min(100, int(read_total * 100 / file_size)))
+            if not truncated and work and alive():
+                scan_segment(bytes(work), work_abs)
+                truncated = len(entries) >= max_entries
+        return entries, truncated
 
     # ------------------------------------------------------------------
     # 사용자 글꼴
@@ -1341,6 +1368,317 @@ class API:
         finally:
             with self._scan_lock:
                 self._scan_running = False
+
+    # ------------------------------------------------------------------
+    # 다른 기기 책: 원본 바이트 읽기 / 받은 책 저장
+    # ------------------------------------------------------------------
+    def read_bytes_b64(self, file_path, offset, length):
+        """보내기용: 파일의 원본 바이트 일부를 base64 로 (최대 4MB)"""
+        try:
+            length = max(0, min(int(length), 4 * 1024 * 1024))
+            with open(file_path, 'rb') as f:
+                f.seek(max(0, int(offset)))
+                data = f.read(length)
+            return base64.b64encode(data).decode('ascii')
+        except Exception as e:
+            print(f"바이트 읽기 실패: {e}")
+            return ''
+
+    def _received_dir(self):
+        d = os.path.join(os.path.expanduser('~'), 'Downloads', 'TextViewer')
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    @staticmethod
+    def _safe_file_name(name):
+        cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', str(name or '')).strip().strip('.')
+        return (cleaned or 'book.txt')[:180]
+
+    def prepare_received_file(self, name, size):
+        """받은 책 저장 경로. 같은 이름·크기 파일이 이미 있으면 exists=True"""
+        try:
+            d = self._received_dir()
+            safe = self._safe_file_name(name)
+            stem, ext = os.path.splitext(safe)
+            path = os.path.join(d, safe)
+            n = 2
+            while os.path.exists(path):
+                if os.path.getsize(path) == int(size):
+                    return {'path': path, 'exists': True, 'dir': d}
+                path = os.path.join(d, f"{stem} ({n}){ext}")
+                n += 1
+            return {'path': path, 'exists': False, 'dir': d}
+        except Exception as e:
+            return {'error': str(e)}
+
+    def _inside_received(self, path):
+        try:
+            d = os.path.normcase(os.path.realpath(self._received_dir()))
+            p = os.path.normcase(os.path.realpath(path))
+            return p.startswith(d + os.sep)
+        except Exception:
+            return False
+
+    def write_file_b64(self, path, b64, append):
+        """받은 책 조각 쓰기 (받은 책 폴더 안에만)"""
+        if not self._inside_received(path):
+            return False
+        try:
+            with open(path, 'ab' if append else 'wb') as f:
+                f.write(base64.b64decode(b64 or ''))
+            return True
+        except Exception as e:
+            print(f"받은 책 저장 실패: {e}")
+            return False
+
+    def delete_received_file(self, path):
+        if not self._inside_received(path):
+            return False
+        try:
+            os.remove(path)
+            return True
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------------
+    # 같은 와이파이: 폰에서 이 PC 서재 열기
+    # ------------------------------------------------------------------
+    LAN_HTTP_PORT = 47900
+    LAN_UDP_PORT = 47901
+
+    def _lan_conf(self):
+        conf = {}
+        try:
+            if os.path.exists(self.lan_path):
+                with open(self.lan_path, 'r', encoding='utf-8') as f:
+                    conf = json.load(f) or {}
+        except Exception:
+            conf = {}
+        if not conf.get('code'):
+            conf['code'] = f"{secrets.randbelow(1000000):06d}"
+            self._lan_save(conf)
+        return conf
+
+    def _lan_save(self, conf):
+        try:
+            with open(self.lan_path, 'w', encoding='utf-8') as f:
+                json.dump(conf, f)
+        except Exception as e:
+            print(f"연결 설정 저장 실패: {e}")
+
+    @staticmethod
+    def _lan_ips():
+        ips = []
+        try:
+            s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s2.connect(('10.255.255.255', 1))
+            ips.append(s2.getsockname()[0])
+            s2.close()
+        except Exception:
+            pass
+        try:
+            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+                if ip not in ips:
+                    ips.append(ip)
+        except Exception:
+            pass
+        private = [ip for ip in ips if ip.startswith(('192.168.', '10.')) or re.match(r'^172\.(1[6-9]|2\d|3[01])\.', ip)]
+        return private or [ip for ip in ips if not ip.startswith('127.')]
+
+    def lan_status(self):
+        conf = self._lan_conf()
+        return {
+            'running': self._lan_http is not None,
+            'port': self.LAN_HTTP_PORT,
+            'ips': self._lan_ips(),
+            'code': conf.get('code', ''),
+            'name': socket.gethostname(),
+            'error': getattr(self, '_lan_error', ''),
+        }
+
+    def lan_new_code(self):
+        conf = self._lan_conf()
+        conf['code'] = f"{secrets.randbelow(1000000):06d}"
+        self._lan_save(conf)
+        return self.lan_status()
+
+    def lan_set_enabled(self, enabled):
+        with self._lan_lock:
+            if enabled and self._lan_http is None:
+                self._lan_error = ''
+                try:
+                    handler = self._lan_handler_class()
+                    httpd = ThreadingHTTPServer(('0.0.0.0', self.LAN_HTTP_PORT), handler)
+                    httpd.daemon_threads = True
+                    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                    self._lan_http = httpd
+                except Exception as e:
+                    self._lan_error = f'서버를 열 수 없습니다: {e}'
+                    print(self._lan_error)
+                    return self.lan_status()
+                stop = threading.Event()
+                self._lan_udp_stop = stop
+                threading.Thread(target=self._lan_udp_proc, args=(stop,), daemon=True).start()
+            elif not enabled and self._lan_http is not None:
+                try:
+                    self._lan_http.shutdown()
+                    self._lan_http.server_close()
+                except Exception:
+                    pass
+                self._lan_http = None
+                if self._lan_udp_stop:
+                    self._lan_udp_stop.set()
+                    self._lan_udp_stop = None
+        return self.lan_status()
+
+    def _lan_udp_proc(self, stop):
+        """'PC 찾기': 폰이 보낸 LTV? 에 이 PC 정보를 답함"""
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(('', self.LAN_UDP_PORT))
+            sock.settimeout(1.0)
+        except Exception as e:
+            print(f"PC 찾기 응답 소켓 실패: {e}")
+            return
+        reply = json.dumps({'app': 'ltv', 'v': 1, 'name': socket.gethostname(), 'port': self.LAN_HTTP_PORT}).encode('utf-8')
+        while not stop.is_set():
+            try:
+                data, addr = sock.recvfrom(256)
+                if data.strip() == b'LTV?':
+                    sock.sendto(reply, addr)
+            except socket.timeout:
+                continue
+            except Exception:
+                time.sleep(0.5)
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+    def _lan_allowed_paths(self):
+        """폰에 보여 줄 수 있는 파일: 전체 텍스트 목록 + 최근 읽은 파일 (TXT·EPUB). 5초 동안 기억"""
+        cache = getattr(self, '_lan_allowed_cache', None)
+        if cache and time.time() - cache[0] < 5:
+            return cache[1]
+        allowed = self._lan_allowed_build()
+        self._lan_allowed_cache = (time.time(), allowed)
+        return allowed
+
+    def _lan_allowed_build(self):
+        allowed = {}
+        try:
+            for f in (self.get_library_index() or {}).get('files', []) or []:
+                p = f.get('path')
+                if p and p.lower().endswith(('.txt', '.epub')):
+                    allowed[os.path.normcase(p)] = f
+        except Exception:
+            pass
+        try:
+            with open(self.config_path, 'r', encoding='utf-8') as fh:
+                cfg = json.load(fh)
+            for r in cfg.get('recent_files', []) or []:
+                p = (r or {}).get('nativePath')
+                if p and p.lower().endswith(('.txt', '.epub')) and os.path.normcase(p) not in allowed and os.path.exists(p):
+                    allowed[os.path.normcase(p)] = {
+                        'path': p, 'name': os.path.basename(p), 'size': os.path.getsize(p),
+                        'mtime': int(os.path.getmtime(p) * 1000), 'dir': os.path.dirname(p)
+                    }
+        except Exception:
+            pass
+        return allowed
+
+    def _lan_handler_class(self):
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def _send(self, status, obj=None, raw=None, ctype='application/json; charset=utf-8'):
+                body = raw if raw is not None else json.dumps(obj, ensure_ascii=False).encode('utf-8')
+                self.send_response(status)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_OPTIONS(self):
+                self.send_response(204)
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.send_header('Access-Control-Allow-Methods', 'GET')
+                self.send_header('Access-Control-Allow-Private-Network', 'true')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def do_GET(self):
+                try:
+                    self._route()
+                except BrokenPipeError:
+                    pass
+                except Exception as e:
+                    try:
+                        self._send(500, {'error': str(e)})
+                    except Exception:
+                        pass
+
+            def _route(self):
+                u = urllib.parse.urlparse(self.path)
+                q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+                route = u.path.rstrip('/')
+                if route == '/ltv/hello':
+                    self._send(200, {'app': 'ltv', 'v': 1, 'name': socket.gethostname()})
+                    return
+                if not secrets.compare_digest(str(q.get('k', '')), str(api._lan_conf().get('code', ''))):
+                    self._send(403, {'error': '연결 코드가 맞지 않습니다.'})
+                    return
+                if route == '/ltv/library':
+                    idx = api.get_library_index() or {}
+                    files = list(api._lan_allowed_paths().values())
+                    self._send(200, {'files': files, 'scannedAt': idx.get('scannedAt', 0), 'name': socket.gethostname()})
+                    return
+
+                path = q.get('path', '')
+                if not path or os.path.normcase(path) not in api._lan_allowed_paths() or not os.path.exists(path):
+                    self._send(404, {'error': 'PC에서 이 파일을 찾을 수 없습니다. PC에서 전체 텍스트를 다시 스캔해 보세요.'})
+                    return
+                enc = q.get('enc', 'utf-8')
+                if route == '/ltv/info':
+                    self._send(200, api.get_file_info(path))
+                elif route == '/ltv/chunk':
+                    res = api.read_chunk(path, int(q.get('offset', 0)), int(q.get('kb', 512)), enc)
+                    if isinstance(res, dict):
+                        res.pop('text', None)
+                    self._send(200, res)
+                elif route == '/ltv/toc':
+                    entries, truncated = api._toc_core(path, enc, q.get('pattern', ''), alive=lambda: True)
+                    self._send(200, {'entries': entries, 'truncated': truncated})
+                elif route == '/ltv/search':
+                    found = []
+                    limit = api._search_core(path, q.get('q', ''), q.get('cs') == '1', enc,
+                                             alive=lambda: True, emit_results=lambda items: found.extend(items))
+                    self._send(200, {'results': found, 'limit': limit})
+                elif route == '/ltv/raw':
+                    size = os.path.getsize(path)
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/octet-stream')
+                    self.send_header('Content-Length', str(size))
+                    self.send_header('Access-Control-Allow-Origin', '*')
+                    self.end_headers()
+                    with open(path, 'rb') as fh:
+                        while True:
+                            block = fh.read(256 * 1024)
+                            if not block:
+                                break
+                            self.wfile.write(block)
+                else:
+                    self._send(404, {'error': 'unknown'})
+
+        return Handler
 
 
 if __name__ == '__main__':

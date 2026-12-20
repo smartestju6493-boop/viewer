@@ -2002,5 +2002,233 @@ class AndroidBridge(private val activity: MainActivity) {
         }
         return result.toString()
     }
-}
 
+    // ------------------------------------------------------------------
+    // 다른 기기 책: 받은 책 저장 / 보내기용 원본 바이트 / 같은 와이파이 PC 서재
+    // ------------------------------------------------------------------
+    private fun receivedDir(): File {
+        val base = if (activity.hasStoragePermission()) {
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "TextViewer")
+        } else {
+            File(activity.getExternalFilesDir(null) ?: activity.filesDir, "received")
+        }
+        if (!base.exists()) base.mkdirs()
+        return base
+    }
+
+    private fun insideReceived(f: File): Boolean {
+        return try {
+            f.canonicalPath.startsWith(receivedDir().canonicalPath + File.separator)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun safeFileName(name: String): String {
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().trim('.')
+        return if (cleaned.isEmpty()) "book.txt" else cleaned.take(180)
+    }
+
+    /** 받은 책 저장 경로. 같은 이름·같은 크기 파일이 이미 있으면 exists=true */
+    @JavascriptInterface
+    fun prepareReceivedFile(name: String, size: Long): String {
+        return try {
+            val dir = receivedDir()
+            val safe = safeFileName(name)
+            val dot = safe.lastIndexOf('.')
+            val stem = if (dot > 0) safe.substring(0, dot) else safe
+            val ext = if (dot > 0) safe.substring(dot) else ""
+            var f = File(dir, safe)
+            var n = 2
+            while (f.exists()) {
+                if (f.length() == size) {
+                    return JSONObject().put("path", f.absolutePath).put("exists", true).put("dir", dir.absolutePath).toString()
+                }
+                f = File(dir, "$stem ($n)$ext")
+                n++
+            }
+            JSONObject().put("path", f.absolutePath).put("exists", false).put("dir", dir.absolutePath).toString()
+        } catch (e: Exception) {
+            JSONObject().put("error", e.message ?: "저장 위치를 만들 수 없습니다.").toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun writeFileBase64(path: String, b64: String, append: Boolean): Boolean {
+        return try {
+            val f = File(path)
+            if (!insideReceived(f)) return false
+            java.io.FileOutputStream(f, append).use { it.write(Base64.decode(b64, Base64.DEFAULT)) }
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun deleteReceivedFile(path: String): Boolean {
+        return try {
+            val f = File(path)
+            insideReceived(f) && f.delete()
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** 보내기용: 파일의 원본 바이트 일부 (최대 4MB) */
+    @JavascriptInterface
+    fun readBytesBase64(uriStr: String, offset: Long, length: Int): String {
+        return try {
+            val stream = activity.openUriOrFileStream(uriStr) ?: return ""
+            stream.use { s ->
+                var skipped = 0L
+                while (skipped < offset) {
+                    val k = s.skip(offset - skipped)
+                    if (k <= 0) {
+                        if (s.read() == -1) break
+                        skipped += 1
+                    } else {
+                        skipped += k
+                    }
+                }
+                val buf = ByteArray(length.coerceIn(0, 4 * 1024 * 1024))
+                var read = 0
+                while (read < buf.size) {
+                    val r = s.read(buf, read, buf.size - read)
+                    if (r == -1) break
+                    read += r
+                }
+                Base64.encodeToString(buf, 0, read, Base64.NO_WRAP)
+            }
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    /** 같은 와이파이의 PC 뷰어에 GET 요청. 결과: window.onLanResponse(id, status, body) */
+    @JavascriptInterface
+    fun lanRequest(id: String, url: String) {
+        Thread {
+            var status: Int
+            var body: String
+            try {
+                val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 4000
+                conn.readTimeout = 60000
+                conn.requestMethod = "GET"
+                status = conn.responseCode
+                val stream = if (status in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                body = stream.use { it.readBytes().toString(Charsets.UTF_8) }
+                conn.disconnect()
+            } catch (e: Exception) {
+                status = 0
+                body = e.message ?: "연결 실패"
+            }
+            activity.postJs("window.onLanResponse && window.onLanResponse(${JSONObject.quote(id)}, $status, ${JSONObject.quote(body)});")
+        }.start()
+    }
+
+    /** 'PC 찾기': 같은 와이파이에 LTV? 를 뿌리고 답한 PC 목록을 window.onLanDiscover(json) 으로 */
+    @JavascriptInterface
+    fun lanDiscover() {
+        Thread {
+            val found = JSONArray()
+            val seen = HashSet<String>()
+            try {
+                java.net.DatagramSocket().use { sock ->
+                    sock.broadcast = true
+                    sock.soTimeout = 300
+                    val msg = "LTV?".toByteArray()
+                    val targets = mutableListOf("255.255.255.255")
+                    try {
+                        val wm = activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+                        @Suppress("DEPRECATION")
+                        val dhcp = wm.dhcpInfo
+                        if (dhcp != null && dhcp.ipAddress != 0 && dhcp.netmask != 0) {
+                            val bc = (dhcp.ipAddress and dhcp.netmask) or dhcp.netmask.inv()
+                            targets.add("${bc and 0xff}.${(bc shr 8) and 0xff}.${(bc shr 16) and 0xff}.${(bc shr 24) and 0xff}")
+                        }
+                    } catch (e: Exception) {
+                    }
+                    val end = System.currentTimeMillis() + 1800
+                    var nextSend = 0L
+                    val buf = ByteArray(2048)
+                    while (System.currentTimeMillis() < end) {
+                        if (System.currentTimeMillis() >= nextSend) {
+                            for (t in targets) {
+                                try {
+                                    sock.send(java.net.DatagramPacket(msg, msg.size, java.net.InetAddress.getByName(t), 47901))
+                                } catch (e: Exception) {
+                                }
+                            }
+                            nextSend = System.currentTimeMillis() + 600
+                        }
+                        try {
+                            val pkt = java.net.DatagramPacket(buf, buf.size)
+                            sock.receive(pkt)
+                            val o = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
+                            val host = pkt.address?.hostAddress
+                            if (o.optString("app") == "ltv" && host != null && seen.add(host)) {
+                                o.put("host", host)
+                                found.put(o)
+                            }
+                        } catch (e: java.net.SocketTimeoutException) {
+                        } catch (e: Exception) {
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+            }
+            activity.postJs("window.onLanDiscover && window.onLanDiscover(${JSONObject.quote(found.toString())});")
+        }.start()
+    }
+
+    /** PC 파일을 폰의 받은 책 폴더로 통째로 받기. 결과: window.onLanDownload(id, ok, pathOrError) */
+    @JavascriptInterface
+    fun lanDownload(id: String, url: String, path: String) {
+        Thread {
+            var ok = false
+            var err = ""
+            val f = File(path)
+            try {
+                if (!insideReceived(f)) throw Exception("저장 위치가 올바르지 않습니다.")
+                val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 4000
+                conn.readTimeout = 60000
+                val code = conn.responseCode
+                if (code !in 200..299) throw Exception("PC 응답 $code")
+                val total = conn.contentLengthLong
+                var done = 0L
+                var lastPct = -1
+                conn.inputStream.use { input ->
+                    java.io.FileOutputStream(f).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r == -1) break
+                            out.write(buf, 0, r)
+                            done += r
+                            if (total > 0) {
+                                val pct = (done * 100 / total).toInt()
+                                if (pct != lastPct && pct % 5 == 0) {
+                                    lastPct = pct
+                                    activity.postJs("window.onLanDownloadProgress && window.onLanDownloadProgress(${JSONObject.quote(id)}, $pct);")
+                                }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+                ok = total <= 0 || done == total
+                if (!ok) err = "받다가 연결이 끊겼습니다."
+            } catch (e: Exception) {
+                err = e.message ?: "받기 실패"
+            }
+            if (!ok) {
+                try { f.delete() } catch (e: Exception) {}
+            }
+            val result = if (ok) f.absolutePath else err
+            activity.postJs("window.onLanDownload && window.onLanDownload(${JSONObject.quote(id)}, $ok, ${JSONObject.quote(result)});")
+        }.start()
+    }
+}

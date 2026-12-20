@@ -266,6 +266,19 @@ function base64ToBytes(base64) {
  * 특정 파일 오프셋에서 라인 단위로 조율된 텍스트 청크를 가져옵니다.
  */
 async function loadTextChunk(startOffset, sizeKB) {
+  // PC 서재(같은 와이파이)에서 연 파일: PC 가 줄 단위로 맞춰 디코딩한 문단을 받아 옴
+  if (isRemotePath(currentReaderPath())) {
+    try {
+      const res = await lanGet('chunk', { path: remotePcPath(currentReaderPath()), offset: Math.max(0, startOffset), kb: sizeKB, enc: state.encoding || 'utf-8' });
+      if (res.error) throw new Error(res.error);
+      return res;
+    } catch (err) {
+      console.error('PC chunk failed', err);
+      showToast(err.message || 'PC에서 내용을 가져오지 못했습니다.');
+      return null;
+    }
+  }
+
   const encLowerInit = (state.encoding || 'utf-8').toLowerCase();
   if (encLowerInit.includes('utf-16')) {
     startOffset = Math.max(0, startOffset - (startOffset % 2));
@@ -961,9 +974,12 @@ async function renderRecentFilesUI(customRecents = null) {
     const isAndroidUri = state.isAndroid && item.key;
     
     // 자동 재로드 가능 시 표시 추가
-    const badge = (isLocalNative || isBrowserHandle || isAndroidUri) 
-      ? ' <span style="color:var(--accent-color);font-size:0.7rem;font-weight:600;">● 바로열기</span>' 
-      : '';
+    const isRemote = isRemotePath(item.key) || isRemotePath(item.nativePath);
+    const badge = isRemote
+      ? ' <span style="color:var(--accent-color);font-size:0.7rem;font-weight:600;">📡 PC 서재</span>'
+      : (isLocalNative || isBrowserHandle || isAndroidUri)
+        ? ' <span style="color:var(--accent-color);font-size:0.7rem;font-weight:600;">● 바로열기</span>'
+        : '';
     
     const li = document.createElement('li');
     li.className = 'recent-item';
@@ -1025,6 +1041,14 @@ async function deleteRecentItem(key) {
 
 // 최근 파일 이어 열기 시도
 async function loadRecentFile(recentItem) {
+  // PC 서재(같은 와이파이)에서 읽던 파일
+  const remoteKey = [recentItem.key, recentItem.nativePath].find(isRemotePath);
+  if (remoteKey && (state.isAndroid || state.isNative)) {
+    const ok = await openRemoteFile(remoteKey, recentItem.offset, recentItem.encoding, false);
+    if (!ok) openExplorer('devices');
+    return;
+  }
+
   // A-2. 안드로이드 모바일 이어 열기
   if (state.isAndroid && recentItem.key) {
     let ok = false;
@@ -1339,6 +1363,7 @@ async function handleZipExtraction(pathOrUri, autoOpenSingle = false) {
 
 // 안드로이드 네이티브 파일 열기 (성공 시 true 반환)
 async function openAndroidUri(uri, offset = 0, encoding = '', silentFail = false) {
+  if (isRemotePath(uri)) return openRemoteFile(uri, offset, encoding, silentFail);
   try {
     const name = window.AndroidBridge.getFileName(uri);
     const validName = (name && name !== 'Unknown') ? name : '';
@@ -1568,7 +1593,9 @@ function startSearch() {
   }
 
   if (state.isSearching) {
-    if (state.isAndroid) {
+    if (isRemotePath(currentReaderPath())) {
+      // PC 검색은 한 번에 끝나므로 결과만 무시
+    } else if (state.isAndroid) {
       window.AndroidBridge.searchFile(state.androidUri, '', false, '');
     } else if (state.isNative) {
       // 네이티브는 강제 파이썬 재생성으로 세션 취소 대체
@@ -1590,7 +1617,9 @@ function startSearch() {
   DOM.searchBtn.textContent = '취소';
   state.isSearching = true;
 
-  if (state.isAndroid && state.androidUri) {
+  if (isRemotePath(currentReaderPath())) {
+    lanRemoteSearch(query, DOM.searchCaseCheck.checked);
+  } else if (state.isAndroid && state.androidUri) {
     window.AndroidBridge.searchFile(
       state.androidUri,
       query,
@@ -1736,6 +1765,7 @@ function chooseEncodingForNewFile(headB64, detected) {
 // 데스크톱 로컬 경로 열기 (성공 시 true)
 async function openNativePath(filePath, targetOffset = 0, customEncoding = '', silentFail = false) {
   if (!filePath) return false;
+  if (isRemotePath(filePath)) return openRemoteFile(filePath, targetOffset, customEncoding, silentFail);
   const lowerPath = filePath.toLowerCase();
   if (lowerPath.endsWith('.zip')) {
     await handleZipExtraction(filePath, true);
@@ -2762,10 +2792,13 @@ function closeExplorer() {
 
 function switchExplorerTab(tab) {
   if (tab === 'library' && !hasLibrarySupport()) tab = 'folder';
+  if (tab === 'devices' && !FX.devicesView) tab = 'folder';
   explorerState.tab = tab;
   FX.tabs.forEach(b => b.classList.toggle('active', b.getAttribute('data-fx-tab') === tab));
   FX.folderView.classList.toggle('active', tab === 'folder');
   FX.libraryView.classList.toggle('active', tab === 'library');
+  if (FX.devicesView) FX.devicesView.classList.toggle('active', tab === 'devices');
+  if (tab === 'devices') setDevicesMode(devState.mode || 'shelf');
   FX.pinBtn.style.visibility = tab === 'folder' ? 'visible' : 'hidden';
   if (state.settings.explorerTab !== tab) {
     state.settings.explorerTab = tab;
@@ -3298,6 +3331,8 @@ async function initInAppExplorer() {
   FX.permBtn = document.getElementById('fx-perm-btn');
   FX.folderView = document.getElementById('fx-folder-view');
   FX.libraryView = document.getElementById('fx-library-view');
+  FX.devicesView = document.getElementById('fx-devices-view');
+  FX.devList = document.getElementById('fx-dev-list');
   FX.chips = document.getElementById('fx-chips');
   FX.breadcrumb = document.getElementById('fx-breadcrumb');
   FX.filter = document.getElementById('fx-filter');
@@ -3474,6 +3509,7 @@ function fxKeyAction(e, typing) {
 }
 
 function fxActiveList() {
+  if (explorerState.tab === 'devices') return FX.devList;
   return explorerState.tab === 'library' ? FX.libList : FX.list;
 }
 
@@ -3797,7 +3833,9 @@ function startTocScan() {
   renderTocList();
   updateCurrentChapter(true);
   try {
-    if (state.isAndroid) {
+    if (isRemotePath(currentReaderPath())) {
+      lanRemoteToc(pattern);
+    } else if (state.isAndroid) {
       window.AndroidBridge.scanToc(state.androidUri, state.encoding || 'utf-8', pattern);
     } else {
       window.pywebview.api.scan_toc(state.nativePath, state.encoding || 'utf-8', pattern);
@@ -4563,6 +4601,7 @@ function closeFileSheet() {
 function refreshExplorerLists() {
   if (!explorerState.open) return;
   if (explorerState.tab === 'library') renderLibraryList();
+  else if (explorerState.tab === 'devices') renderDevicesView();
   else renderFolderList();
 }
 
@@ -4584,6 +4623,7 @@ function initClassificationUI() {
       switchExplorerTab('folder');
       navigateExplorer(f.dir || fxDirname(f.path));
     }
+    else if (act === 'send') shelfSendWithUI(f);
   });
 
   // 폴더 보기에서도 파일을 길게 누르면 분류 메뉴
@@ -5038,6 +5078,7 @@ async function syncUploadProgress(force = false) {
       setSyncStatus(mine && mine.timestamp > entry.timestamp
         ? `다른 기기 기록이 더 최신 · ${fxTime(Date.now())}`
         : `올림 ${entry.percent}% · ${fxTime(Date.now())}`);
+      setTimeout(shelfMaybeAutoUpload, 1000);
     }
   } catch (e) {
     setSyncStatus(`동기화 실패: ${e.message}`);
@@ -5345,6 +5386,817 @@ function initSyncUI() {
   window.addEventListener('blur', flush);
 }
 
+/* ---------------- ⑬ 다른 기기 책 (Gist 보내기·받기 / 같은 와이파이 PC 서재) ---------------- */
+
+const SHELF_FILE = 'large-text-viewer-shelf.json';
+const SHELF_PART = 900000; // 조각 하나의 base64 글자 수 (Gist API 는 파일마다 1MB 까지만 내용을 돌려줌)
+const SHELF_AUTO_MAX = 10; // 자동으로 올려 두는 책은 최근 10권만
+const SHELF_MAX_SIZE = 40 * 1024 * 1024;
+const REMOTE_PREFIX = 'ltv-remote:';
+const LAN_PORT = 47900;
+
+const devState = { mode: 'shelf', books: [], booksLoaded: false, booksAt: 0, busy: '', rows: [] };
+const lanState = { files: null, name: '', loading: false, error: '', seq: 0, pending: {}, downloads: {} };
+
+function isRemotePath(p) {
+  return typeof p === 'string' && p.startsWith(REMOTE_PREFIX);
+}
+
+function remotePathOf(pcPath) {
+  return REMOTE_PREFIX + pcPath;
+}
+
+function remotePcPath(vpath) {
+  return isRemotePath(vpath) ? vpath.slice(REMOTE_PREFIX.length) : vpath;
+}
+
+function currentReaderPath() {
+  if (state.isAndroid) return state.androidUri || '';
+  if (state.isNative) return state.nativePath || '';
+  return '';
+}
+
+function devBytesToBase64(bytes) {
+  let s = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) s += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  return btoa(s);
+}
+
+/** 내용 확인용 해시 (보안 용도 아님) */
+function devBytesHash(bytes) {
+  let h1 = 0xdeadbeef ^ bytes.length;
+  let h2 = 0x41c6ce57 ^ bytes.length;
+  for (let i = 0; i < bytes.length; i++) {
+    const ch = bytes[i];
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+async function devGzip(bytes) {
+  if (typeof CompressionStream === 'undefined') return null;
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function devGunzip(bytes) {
+  if (typeof DecompressionStream === 'undefined') throw new Error('이 기기에서는 압축을 풀 수 없습니다.');
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function devFileSize(path) {
+  try {
+    if (state.isAndroid) return parseInt(window.AndroidBridge.getFileSize(path), 10) || 0;
+    const info = await window.pywebview.api.get_file_info(path);
+    return info && !info.error ? info.size : 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+/** 보내기용: 파일 원본 바이트 전체 */
+async function devReadFileBytes(path, size, onProgress) {
+  const out = new Uint8Array(size);
+  const step = 2 * 1024 * 1024;
+  for (let off = 0; off < size; off += step) {
+    const len = Math.min(step, size - off);
+    const b64 = state.isAndroid
+      ? window.AndroidBridge.readBytesBase64(path, off, len)
+      : await window.pywebview.api.read_bytes_b64(path, off, len);
+    const bytes = base64ToBytes(b64 || '');
+    if (bytes.length !== len) throw new Error('파일을 끝까지 읽지 못했습니다.');
+    out.set(bytes, off);
+    if (onProgress) onProgress(Math.round(((off + len) / size) * 100));
+  }
+  return out;
+}
+
+async function devPrepareReceived(name, size) {
+  const res = state.isAndroid
+    ? JSON.parse(window.AndroidBridge.prepareReceivedFile(name, size))
+    : await window.pywebview.api.prepare_received_file(name, size);
+  if (!res || res.error) throw new Error((res && res.error) || '저장할 위치를 만들 수 없습니다.');
+  return res;
+}
+
+/** 받은 책을 이 기기의 받은 책 폴더(다운로드/TextViewer)에 저장하고 경로를 돌려줌 */
+async function devSaveReceived(name, bytes) {
+  const prep = await devPrepareReceived(name, bytes.length);
+  if (prep.exists) return prep.path;
+  const step = 1024 * 1024;
+  for (let off = 0; off < bytes.length || off === 0; off += step) {
+    const b64 = devBytesToBase64(bytes.subarray(off, off + step));
+    const ok = state.isAndroid
+      ? window.AndroidBridge.writeFileBase64(prep.path, b64, off > 0)
+      : await window.pywebview.api.write_file_b64(prep.path, b64, off > 0);
+    if (!ok) {
+      try {
+        if (state.isAndroid) window.AndroidBridge.deleteReceivedFile(prep.path);
+        else await window.pywebview.api.delete_received_file(prep.path);
+      } catch (e) {}
+      throw new Error('받은 책을 저장하지 못했습니다.');
+    }
+    if (bytes.length === 0) break;
+  }
+  return prep.path;
+}
+
+async function devOpenLocal(path) {
+  if (state.isAndroid) return openAndroidUri(path);
+  return openNativePath(path);
+}
+
+function devSetBusy(text) {
+  devState.busy = text || '';
+  const el = document.getElementById('fx-dev-busy');
+  if (el) {
+    el.textContent = devState.busy;
+    el.style.display = devState.busy ? '' : 'none';
+  }
+}
+
+/* ---------- Gist 보내기·받기 ---------- */
+
+function shelfReady() {
+  return syncActive() && (state.settings.syncProvider || 'gist') === 'gist';
+}
+
+async function shelfRead() {
+  const id = await gistEnsureId();
+  const g = await gistApi('GET', `/gists/${id}`);
+  const f = g.files && g.files[SHELF_FILE];
+  if (!f) return { books: [] };
+  let content = f.content;
+  if (f.truncated && f.raw_url) content = await (await fetch(f.raw_url, { cache: 'no-store' })).text();
+  try {
+    const o = JSON.parse(content || '{}');
+    return { books: Array.isArray(o.books) ? o.books : [] };
+  } catch (e) {
+    return { books: [] };
+  }
+}
+
+async function shelfWrite(books) {
+  await gistApi('PATCH', `/gists/${state.settings.syncGistId}`, { files: { [SHELF_FILE]: { content: JSON.stringify({ books }) } } });
+  devState.books = books;
+  devState.booksLoaded = true;
+  devState.booksAt = Date.now();
+}
+
+/**
+ * 책 보내기: 원본을 gzip 으로 압축 → base64 → 900KB 조각으로 나눠 책마다 비공개 Gist 하나에 올림
+ * 목록(shelf)은 진행도 Gist 의 large-text-viewer-shelf.json 에 기록
+ */
+async function shelfSend(file, opts = {}) {
+  if (!shelfReady()) throw new Error('먼저 설정에서 기기 간 진행도 동기화(GitHub 토큰)를 켜 주세요.');
+  if (isRemotePath(file.path)) throw new Error('PC 서재에서 연 파일은 보낼 수 없습니다. 먼저 폰에 저장해 주세요.');
+  const progress = opts.onProgress || (() => {});
+  const size = file.size || await devFileSize(file.path);
+  if (!(size > 0)) throw new Error('파일을 읽을 수 없습니다.');
+  if (size > SHELF_MAX_SIZE) throw new Error('40MB가 넘는 파일은 보낼 수 없습니다.');
+
+  const before = await shelfRead();
+  if (opts.auto && before.books.some(b => b.name === file.name && b.size === size)) return { already: true };
+
+  progress('읽는 중', 0);
+  const bytes = await devReadFileBytes(file.path, size, p => progress('읽는 중', p));
+  const hash = devBytesHash(bytes);
+  const existing = before.books.find(b => b.hash === hash);
+  if (existing) {
+    if (!opts.auto && existing.auto) {
+      existing.auto = false;
+      existing.at = Date.now();
+      existing.from = deviceLabel();
+      await shelfWrite(before.books);
+    }
+    return { already: true, book: existing };
+  }
+
+  progress('압축하는 중', 0);
+  let packed = await devGzip(bytes);
+  const gz = !!packed;
+  if (!packed) packed = bytes;
+  const b64 = devBytesToBase64(packed);
+  const parts = [];
+  for (let i = 0; i < b64.length; i += SHELF_PART) parts.push(b64.slice(i, i + SHELF_PART));
+  const partName = i => `part-${String(i).padStart(3, '0')}.b64`;
+  const meta = { app: 'ltv', name: file.name, size, hash, gz, parts: parts.length };
+
+  progress('올리는 중', 0);
+  const created = await gistApi('POST', '/gists', {
+    description: `Large Text Viewer 책: ${file.name}`,
+    public: false,
+    files: { 'book.json': { content: JSON.stringify(meta) }, [partName(0)]: { content: parts[0] } }
+  });
+  try {
+    for (let i = 1; i < parts.length; i++) {
+      progress('올리는 중', Math.round((i / parts.length) * 100));
+      await gistApi('PATCH', `/gists/${created.id}`, { files: { [partName(i)]: { content: parts[i] } } });
+    }
+  } catch (e) {
+    try { await gistApi('DELETE', `/gists/${created.id}`); } catch (e2) {}
+    throw e;
+  }
+  progress('올리는 중', 100);
+
+  const book = { id: created.id, name: file.name, size, hash, gz, parts: parts.length, from: deviceLabel(), at: Date.now(), auto: !!opts.auto };
+  const shelf = await shelfRead();
+  let books = [book].concat(shelf.books.filter(b => b.hash !== hash));
+  const autos = books.filter(b => b.auto);
+  if (autos.length > SHELF_AUTO_MAX) {
+    const drop = autos.slice(SHELF_AUTO_MAX);
+    for (const old of drop) {
+      try { await gistApi('DELETE', `/gists/${old.id}`); } catch (e) {}
+    }
+    const ids = new Set(drop.map(b => b.id));
+    books = books.filter(b => !ids.has(b.id));
+  }
+  await shelfWrite(books);
+  return { book };
+}
+
+async function shelfDelete(book) {
+  try {
+    await gistApi('DELETE', `/gists/${book.id}`);
+  } catch (e) {
+    if (e.status !== 404) throw e;
+  }
+  const shelf = await shelfRead();
+  await shelfWrite(shelf.books.filter(b => b.id !== book.id));
+}
+
+/** 받기: 조각을 모아 압축을 풀고, 크기·해시를 확인한 뒤 저장. 저장한 경로를 돌려줌 */
+async function shelfReceive(book, onProgress) {
+  const progress = onProgress || (() => {});
+  const prep = await devPrepareReceived(book.name, book.size);
+  let path = prep.exists ? prep.path : '';
+  if (!path) {
+    progress('받는 중', 0);
+    const g = await gistApi('GET', `/gists/${book.id}`);
+    const names = Object.keys(g.files || {}).filter(n => /^part-\d{3}\.b64$/.test(n)).sort();
+    if (names.length !== book.parts) throw new Error('올린 조각이 모자랍니다. 보낸 기기에서 다시 보내 주세요.');
+    let b64 = '';
+    for (let i = 0; i < names.length; i++) {
+      const f = g.files[names[i]];
+      let c = f.content || '';
+      if (f.truncated && f.raw_url) c = await (await fetch(f.raw_url, { cache: 'no-store' })).text();
+      b64 += c;
+      progress('받는 중', Math.round(((i + 1) / names.length) * 100));
+    }
+    let bytes = base64ToBytes(b64);
+    if (book.gz) bytes = await devGunzip(bytes);
+    if (bytes.length !== book.size || devBytesHash(bytes) !== book.hash) throw new Error('받은 내용이 원본과 다릅니다. 다시 받아 주세요.');
+    path = await devSaveReceived(book.name, bytes);
+  }
+  // 직접 보낸 책은 받은 뒤 Gist 에서 지움 (자동으로 올려 둔 책은 남겨 둠)
+  if (state.settings.shelfDeleteAfterReceive !== false && !book.auto && book.from !== deviceLabel()) {
+    try { await shelfDelete(book); } catch (e) {}
+  }
+  return path;
+}
+
+async function shelfSendWithUI(file) {
+  if (!shelfReady()) { showToast('먼저 설정에서 기기 간 진행도 동기화(GitHub 토큰)를 켜 주세요.'); return; }
+  const label = syncShortName(file.name);
+  try {
+    const r = await shelfSend(file, {
+      onProgress: (step, pct) => {
+        devSetBusy(`「${label}」 ${step} ${pct}%`);
+        showToast(`「${label}」 ${step}… ${pct}%`);
+      }
+    });
+    devSetBusy('');
+    showToast(r.already ? '이미 올려 둔 책입니다. 다른 기기의 "다른 기기 → 보낸 책"에서 받을 수 있습니다.' : '보냈습니다. 다른 기기의 "다른 기기 → 보낸 책"에서 받으세요.');
+    if (explorerState.open && explorerState.tab === 'devices') renderDevicesView();
+  } catch (e) {
+    devSetBusy('');
+    showToast(`보내지 못했습니다: ${e.message}`);
+  }
+}
+
+async function shelfOpenWithUI(book) {
+  const label = syncShortName(book.name);
+  try {
+    const path = await shelfReceive(book, (step, pct) => devSetBusy(`「${label}」 ${step} ${pct}%`));
+    devSetBusy('');
+    await devOpenLocal(path);
+    showToast('받은 책을 열었습니다. 다운로드/TextViewer 폴더에 저장돼 있습니다.');
+    devState.booksLoaded = false;
+  } catch (e) {
+    devSetBusy('');
+    showToast(`받지 못했습니다: ${e.message}`);
+  }
+}
+
+// 읽는 중인 책 자동으로 올려 두기 (진행도를 올린 뒤 한 번씩 확인)
+async function shelfMaybeAutoUpload() {
+  if (!state.settings.shelfAutoUpload || !shelfReady()) return;
+  const f = v4CurrentFile();
+  if (!f || !f.path || isRemotePath(f.path) || !f.size || f.size > SHELF_MAX_SIZE) return;
+  const key = `${f.name}|${f.size}`;
+  syncState.shelfTried = syncState.shelfTried || {};
+  if (syncState.shelfTried[key]) return;
+  syncState.shelfTried[key] = true;
+  try {
+    const r = await shelfSend(f, { auto: true });
+    if (!r.already) setSyncStatus(`책 올려 둠 · ${fxTime(Date.now())}`);
+  } catch (e) {
+    console.warn('자동 올리기 실패', e);
+  }
+}
+
+/* ---------- 같은 와이파이: PC 서재 ---------- */
+
+function lanPeer() {
+  const p = state.settings.lanPeer;
+  return p && p.host ? p : null;
+}
+
+function lanUrl(route, params) {
+  const p = lanPeer();
+  const q = new URLSearchParams(Object.assign({ k: state.settings.lanCode || '' }, params || {}));
+  return `http://${p.host}:${p.port || LAN_PORT}/ltv/${route}?${q.toString()}`;
+}
+
+function lanRequestRaw(url) {
+  if (state.isAndroid && window.AndroidBridge && window.AndroidBridge.lanRequest) {
+    return new Promise((resolve) => {
+      const id = `r${++lanState.seq}`;
+      lanState.pending[id] = resolve;
+      window.AndroidBridge.lanRequest(id, url);
+    });
+  }
+  return fetch(url, { cache: 'no-store' })
+    .then(async r => ({ status: r.status, body: await r.text() }))
+    .catch(e => ({ status: 0, body: e.message }));
+}
+
+window.onLanResponse = function (id, status, body) {
+  const resolve = lanState.pending[id];
+  if (!resolve) return;
+  delete lanState.pending[id];
+  resolve({ status, body });
+};
+
+async function lanGet(route, params) {
+  if (!lanPeer()) throw new Error('먼저 "다른 기기 → PC 서재"에서 PC를 연결해 주세요.');
+  const r = await lanRequestRaw(lanUrl(route, params));
+  if (r.status === 0) throw new Error('PC에 연결할 수 없습니다. 같은 와이파이인지, PC 뷰어 설정에서 "폰에서 이 PC 서재 열기"가 켜져 있는지 확인해 주세요.');
+  let data = null;
+  try { data = JSON.parse(r.body); } catch (e) {}
+  if (r.status === 403) throw new Error('연결 코드가 맞지 않습니다. PC 설정에 보이는 연결 코드를 다시 입력해 주세요.');
+  if (r.status !== 200 || !data) throw new Error((data && data.error) || `PC 응답 오류 (${r.status})`);
+  return data;
+}
+
+function lanDiscover() {
+  return new Promise((resolve) => {
+    if (!(state.isAndroid && window.AndroidBridge && window.AndroidBridge.lanDiscover)) { resolve([]); return; }
+    window.onLanDiscover = (json) => {
+      try { resolve(JSON.parse(json) || []); } catch (e) { resolve([]); }
+    };
+    window.AndroidBridge.lanDiscover();
+  });
+}
+
+async function lanLoadLibrary() {
+  lanState.loading = true;
+  lanState.error = '';
+  renderDevicesView();
+  try {
+    const data = await lanGet('library');
+    lanState.files = (data.files || []).filter(f => /\.(txt|epub)$/i.test(f.name || ''));
+    lanState.name = data.name || (lanPeer() && lanPeer().name) || 'PC';
+    if (!data.scannedAt && !lanState.files.length) lanState.error = 'PC에서 "전체 텍스트" 스캔을 한 번 해 주세요.';
+  } catch (e) {
+    lanState.files = null;
+    lanState.error = e.message;
+  } finally {
+    lanState.loading = false;
+    renderDevicesView();
+  }
+}
+
+/** PC 파일을 이 기기에서 바로 열기 (내려받지 않고 필요한 부분만 읽음) */
+async function openRemoteFile(vpath, targetOffset = 0, customEncoding = '', silentFail = false) {
+  const pcPath = remotePcPath(vpath);
+  let info;
+  try {
+    info = await lanGet('info', { path: pcPath });
+  } catch (e) {
+    if (!silentFail) showToast(e.message);
+    return false;
+  }
+  if (!info || info.error || !(info.size > 0)) {
+    if (!silentFail) showToast((info && info.error) || 'PC 파일을 열 수 없습니다.');
+    return false;
+  }
+  const name = info.name;
+  const size = info.size;
+  state.finishPromptShown = false;
+  state.isCurrentFileDeleted = false;
+  if (state.isAndroid) {
+    state.androidUri = vpath;
+    state.androidFileName = name;
+    state.androidFileSize = size;
+    state.file = null;
+    state.fileHandle = null;
+    state.nativePath = '';
+    state.fileKey = vpath;
+  } else {
+    state.isNative = true;
+    state.nativePath = vpath;
+    state.nativeFileName = name;
+    state.nativeFileSize = size;
+    state.fileKey = generateFileKey(name, size, info.lastModified || 0);
+  }
+
+  if (targetOffset === 0 && !customEncoding) {
+    const match = getRecentFilesList().find(r => r.key === state.fileKey || r.nativePath === vpath);
+    if (match) {
+      targetOffset = match.offset || 0;
+      customEncoding = match.encoding || '';
+    }
+  }
+  state.encoding = customEncoding || chooseEncodingForNewFile(info.head_b64, info.detected_encoding);
+  DOM.encodingSelect.value = state.encoding;
+  DOM.fileTitleDisplay.textContent = name;
+  DOM.fileTitleDisplay.setAttribute('title', `PC: ${pcPath}`);
+
+  await loadBookmarksFromStorage();
+  closeExplorer();
+  if (isMobileLayout()) setSidebarOpen(false);
+  await jumpToOffset(targetOffset);
+  DOM.welcomeScreen.style.display = 'none';
+  DOM.readerViewport.style.display = 'flex';
+  DOM.bookmarkFloatBtn.style.display = 'flex';
+  saveProgressToStorage();
+  onReaderFileOpened();
+  syncNativeReaderFlags();
+  return true;
+}
+
+function lanRemoteSearch(query, caseSensitive) {
+  const done = (results, limit) => {
+    if (!state.isSearching) return;
+    if (results.length) window.onPythonSearchResults(results);
+    if (limit && window.onPythonSearchLimit) window.onPythonSearchLimit(3000);
+    window.onPythonSearchDone();
+  };
+  lanGet('search', { path: remotePcPath(currentReaderPath()), q: query, cs: caseSensitive ? '1' : '0', enc: state.encoding })
+    .then(r => done(r.results || [], r.limit))
+    .catch(e => window.onPythonSearchError(e.message));
+}
+
+function lanRemoteToc(pattern) {
+  const vpath = currentReaderPath();
+  lanGet('toc', { path: remotePcPath(vpath), enc: state.encoding || 'utf-8', pattern })
+    .then((r) => { if (currentReaderPath() === vpath) window.onTocResult(r.entries || [], !!r.truncated); })
+    .catch((e) => { if (currentReaderPath() === vpath) window.onTocError(e.message); });
+}
+
+/** PC 파일을 이 기기의 받은 책 폴더에 통째로 저장 */
+async function lanDownloadToDevice(file) {
+  if (state.isAndroid && window.AndroidBridge && window.AndroidBridge.lanDownload) {
+    const prep = await devPrepareReceived(file.name, file.size);
+    if (prep.exists) return prep.path;
+    return new Promise((resolve, reject) => {
+      const id = `d${++lanState.seq}`;
+      lanState.downloads[id] = { resolve, reject, name: file.name };
+      window.AndroidBridge.lanDownload(id, lanUrl('raw', { path: file.path }), prep.path);
+    });
+  }
+  const r = await fetch(lanUrl('raw', { path: file.path }), { cache: 'no-store' });
+  if (!r.ok) throw new Error(`PC 응답 오류 (${r.status})`);
+  return devSaveReceived(file.name, new Uint8Array(await r.arrayBuffer()));
+}
+
+window.onLanDownloadProgress = function (id, pct) {
+  const d = lanState.downloads[id];
+  if (d) devSetBusy(`「${syncShortName(d.name)}」 받는 중 ${pct}%`);
+};
+
+window.onLanDownload = function (id, ok, result) {
+  const d = lanState.downloads[id];
+  if (!d) return;
+  delete lanState.downloads[id];
+  if (ok) d.resolve(result); else d.reject(new Error(result));
+};
+
+async function lanSaveWithUI(file, openAfter) {
+  devSetBusy(`「${syncShortName(file.name)}」 받는 중…`);
+  try {
+    const path = await lanDownloadToDevice(file);
+    devSetBusy('');
+    showToast(`${state.isAndroid ? '폰' : '이 PC'}에 저장했습니다 (다운로드/TextViewer).`);
+    if (openAfter) await devOpenLocal(path);
+  } catch (e) {
+    devSetBusy('');
+    showToast(`저장하지 못했습니다: ${e.message}`);
+  }
+}
+
+/* ---------- 탐색기 '다른 기기' 탭 ---------- */
+
+async function shelfRefresh() {
+  if (!shelfReady()) {
+    devState.books = [];
+    devState.booksLoaded = true;
+    renderDevicesView();
+    return;
+  }
+  devSetBusy('보낸 책 목록 불러오는 중…');
+  try {
+    const shelf = await shelfRead();
+    devState.books = shelf.books;
+    devState.booksLoaded = true;
+    devState.booksAt = Date.now();
+  } catch (e) {
+    showToast(`목록을 불러오지 못했습니다: ${e.message}`);
+  } finally {
+    devSetBusy('');
+    renderDevicesView();
+  }
+}
+
+function setDevicesMode(mode) {
+  devState.mode = mode;
+  document.querySelectorAll('.fx-dev-mode').forEach(b => b.classList.toggle('active', b.getAttribute('data-dev') === mode));
+  const shelfPanel = document.getElementById('fx-dev-shelf');
+  const lanPanel = document.getElementById('fx-dev-lan');
+  if (shelfPanel) shelfPanel.style.display = mode === 'shelf' ? '' : 'none';
+  if (lanPanel) lanPanel.style.display = mode === 'lan' ? '' : 'none';
+  if (state.settings.devicesMode !== mode) {
+    state.settings.devicesMode = mode;
+    persistSettingsQuiet();
+  }
+  if (mode === 'shelf' && (!devState.booksLoaded || Date.now() - devState.booksAt > 60000)) shelfRefresh();
+  else if (mode === 'lan' && lanPeer() && lanState.files === null && !lanState.loading) lanLoadLibrary();
+  else renderDevicesView();
+}
+
+function renderDevicesView() {
+  const list = document.getElementById('fx-dev-list');
+  if (!list) return;
+  devSetBusy(devState.busy);
+  const shelfStatus = document.getElementById('fx-shelf-status');
+  const lanStatus = document.getElementById('fx-lan-status');
+  const connect = document.getElementById('fx-lan-connect');
+  const lanTools = document.getElementById('fx-lan-tools');
+  devState.rows = [];
+
+  if (devState.mode === 'shelf') {
+    if (!shelfReady()) {
+      if (shelfStatus) shelfStatus.textContent = 'Gist 동기화를 켜면 쓸 수 있습니다';
+      list.innerHTML = '<li class="fx-empty">설정 → <b>기기 간 진행도 동기화</b>에 GitHub 토큰을 넣으면<br>책을 다른 기기로 보내고 받을 수 있습니다.</li>';
+      return;
+    }
+    const books = devState.books || [];
+    if (shelfStatus) shelfStatus.textContent = devState.booksLoaded ? `${books.length}권 · ${fxTime(devState.booksAt || Date.now())} 확인` : '불러오는 중…';
+    if (!books.length) {
+      list.innerHTML = '<li class="fx-empty">보낸 책이 없습니다.<br>책이 있는 기기에서 파일을 길게 눌러(PC는 오른쪽 클릭) <b>📤 다른 기기로 보내기</b>를 누르세요.<br>설정에서 "읽는 중인 책 자동으로 올려 두기"를 켜도 됩니다.</li>';
+      return;
+    }
+    devState.rows = books.map(b => ({ kind: 'book', book: b }));
+    list.innerHTML = books.map((b, i) => {
+      const mine = b.from === deviceLabel();
+      const meta = `${b.from || '다른 기기'}${b.auto ? '에서 읽는 중' : '에서 보냄'} · ${formatBytes(b.size || 0)} · ${fxRelTime(b.at || 0)}`;
+      const right = `<span class="fx-badge${mine ? '' : ' later'}">${mine ? '보낸 책' : '받기'}</span>`;
+      return fxRowHtml(i, mine ? '📤' : '📥', b.name, meta, right, 'file');
+    }).join('');
+    return;
+  }
+
+  // PC 서재
+  const peer = lanPeer();
+  const showConnect = !peer || devState.lanEditing;
+  if (connect) connect.style.display = showConnect ? '' : 'none';
+  if (lanTools) lanTools.style.display = showConnect ? 'none' : '';
+  const discoverBtn = document.getElementById('fx-lan-discover');
+  if (discoverBtn) discoverBtn.style.display = state.isAndroid ? '' : 'none';
+  if (showConnect) {
+    const host = document.getElementById('fx-lan-host');
+    const code = document.getElementById('fx-lan-code');
+    if (host && document.activeElement !== host && !host.value) host.value = peer ? peer.host : '';
+    if (code && document.activeElement !== code && !code.value) code.value = state.settings.lanCode || '';
+    list.innerHTML = `<li class="fx-empty">PC 뷰어의 설정에서 <b>📡 폰에서 이 PC 서재 열기</b>를 켜면<br>PC 주소와 연결 코드가 보입니다. 위에 입력하고 <b>연결</b>을 누르세요.${state.isAndroid ? '<br>같은 와이파이라면 <b>PC 찾기</b>로 주소를 자동으로 채울 수 있습니다.' : ''}</li>`;
+    return;
+  }
+  if (lanState.loading) {
+    if (lanStatus) lanStatus.textContent = `${peer.name || peer.host} 연결 중…`;
+    list.innerHTML = '<li class="fx-empty">PC 서재를 불러오는 중입니다…</li>';
+    return;
+  }
+  if (lanState.error && !lanState.files) {
+    if (lanStatus) lanStatus.textContent = `${peer.name || peer.host} · 연결 안 됨`;
+    list.innerHTML = `<li class="fx-empty">${escapeHTML(lanState.error)}<br><button class="fx-rescan-btn" data-lan-act="retry">다시 연결</button></li>`;
+    return;
+  }
+  const files = lanState.files || [];
+  const q = ((document.getElementById('fx-lan-search') || {}).value || '').trim().toLowerCase();
+  const sort = state.settings.lanSort || 'date';
+  let rows = files.filter(f => !q || (f.name || '').toLowerCase().includes(q) || (f.dir || '').toLowerCase().includes(q));
+  if (sort === 'name') rows.sort((a, b) => fxCollator.compare(a.name, b.name));
+  else if (sort === 'size') rows.sort((a, b) => (b.size || 0) - (a.size || 0));
+  else rows.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+  if (lanStatus) lanStatus.textContent = `${lanState.name || peer.name || peer.host} · ${files.length}개${lanState.error ? ` · ${lanState.error}` : ''}`;
+  if (!rows.length) {
+    list.innerHTML = `<li class="fx-empty">${q ? `'${escapeHTML(q)}'와 일치하는 파일이 없습니다.` : 'PC 서재가 비어 있습니다.'}</li>`;
+    return;
+  }
+  const lookup = buildRecentLookup();
+  const shown = rows.slice(0, 600);
+  devState.rows = shown.map(f => ({ kind: 'lan', file: f }));
+  list.innerHTML = shown.map((f, i) => {
+    const meta = `${formatBytes(f.size || 0)} · ${fxDate(f.mtime)} · ${fxShortDir(f.dir || '')}`;
+    return fxRowHtml(i, fxIcon(f.name), f.name, meta, statusBadgeHtml(remotePathOf(f.path), f.name, f.size, lookup), 'file');
+  }).join('') + (rows.length > shown.length ? `<li class="fx-more">${rows.length - shown.length}개 더 있음 · 검색으로 좁혀 주세요</li>` : '');
+}
+
+function devActionSheet(title, actions) {
+  let sheet = document.getElementById('dev-action-sheet');
+  if (!sheet) {
+    sheet = document.createElement('div');
+    sheet.id = 'dev-action-sheet';
+    sheet.className = 'fx-sheet-backdrop';
+    document.body.appendChild(sheet);
+  }
+  sheet.innerHTML = `<div class="fx-sheet"><div class="fx-sheet-title">${escapeHTML(title)}</div>
+    ${actions.map((a, i) => `<button class="fx-sheet-btn" data-i="${i}">${escapeHTML(a.label)}</button>`).join('')}
+    <button class="fx-sheet-btn fx-sheet-cancel">닫기</button></div>`;
+  sheet.classList.add('show');
+  sheet.onclick = (e) => {
+    if (e.target === sheet || e.target.closest('.fx-sheet-cancel')) { sheet.classList.remove('show'); return; }
+    const b = e.target.closest('.fx-sheet-btn[data-i]');
+    if (!b) return;
+    sheet.classList.remove('show');
+    const a = actions[parseInt(b.getAttribute('data-i'), 10)];
+    if (a) a.run();
+  };
+}
+
+function devRowAction(row, menu) {
+  if (!row) return;
+  if (row.kind === 'book') {
+    const b = row.book;
+    if (!menu) { shelfOpenWithUI(b); return; }
+    devActionSheet(b.name, [
+      { label: '📥 받아서 열기', run: () => shelfOpenWithUI(b) },
+      { label: '🗑 Gist에서 지우기', run: async () => {
+        try { await shelfDelete(b); showToast('Gist에서 지웠습니다.'); } catch (e) { showToast(`지우지 못했습니다: ${e.message}`); }
+        renderDevicesView();
+      } }
+    ]);
+    return;
+  }
+  const f = row.file;
+  if (!menu) { openRemoteFile(remotePathOf(f.path)); return; }
+  devActionSheet(f.name, [
+    { label: '📖 PC에서 바로 읽기', run: () => openRemoteFile(remotePathOf(f.path)) },
+    { label: `📥 ${state.isAndroid ? '폰' : '이 기기'}에 저장하고 열기`, run: () => lanSaveWithUI(f, true) },
+    { label: `💾 ${state.isAndroid ? '폰' : '이 기기'}에 저장만`, run: () => lanSaveWithUI(f, false) }
+  ]);
+}
+
+async function lanConnectFromForm() {
+  const hostEl = document.getElementById('fx-lan-host');
+  const codeEl = document.getElementById('fx-lan-code');
+  let host = (hostEl && hostEl.value || '').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  let port = LAN_PORT;
+  const m = host.match(/^(.+):(\d+)$/);
+  if (m) { host = m[1]; port = parseInt(m[2], 10); }
+  const code = (codeEl && codeEl.value || '').replace(/\D/g, '');
+  if (!host) {
+    if (state.isAndroid) { await lanDiscoverWithUI(); return; }
+    showToast('PC 주소를 입력해 주세요.');
+    return;
+  }
+  if (code.length !== 6) { showToast('PC 설정에 보이는 6자리 연결 코드를 입력해 주세요.'); return; }
+  state.settings.lanPeer = { host, port, name: (lanPeer() && lanPeer().host === host) ? lanPeer().name : '' };
+  state.settings.lanCode = code;
+  persistSettingsQuiet();
+  devState.lanEditing = false;
+  lanState.files = null;
+  await lanLoadLibrary();
+  if (lanState.files) showToast('PC 서재에 연결했습니다.');
+}
+
+async function lanDiscoverWithUI() {
+  devSetBusy('같은 와이파이에서 PC를 찾는 중…');
+  const found = await lanDiscover();
+  devSetBusy('');
+  if (!found.length) {
+    showToast('PC를 찾지 못했습니다. PC 뷰어에서 "폰에서 이 PC 서재 열기"를 켰는지 확인하고, 안 되면 PC 주소를 직접 입력해 주세요.');
+    return;
+  }
+  const pick = (pc) => {
+    const host = document.getElementById('fx-lan-host');
+    if (host) host.value = pc.host;
+    state.settings.lanPeer = { host: pc.host, port: pc.port || LAN_PORT, name: pc.name || '' };
+    persistSettingsQuiet();
+    showToast(`${pc.name || pc.host}을(를) 찾았습니다. 연결 코드를 입력하고 연결을 누르세요.`);
+    const code = document.getElementById('fx-lan-code');
+    if (code) code.focus();
+  };
+  if (found.length === 1) pick(found[0]);
+  else devActionSheet('연결할 PC를 고르세요', found.map(pc => ({ label: `💻 ${pc.name || 'PC'} (${pc.host})`, run: () => pick(pc) })));
+}
+
+function initDevicesUI() {
+  const list = document.getElementById('fx-dev-list');
+  if (!list || list._bound) return;
+  list._bound = true;
+  devState.mode = state.settings.devicesMode === 'lan' ? 'lan' : 'shelf';
+  document.querySelectorAll('.fx-dev-mode').forEach(b => b.addEventListener('click', () => setDevicesMode(b.getAttribute('data-dev'))));
+  list.addEventListener('click', (e) => {
+    const act = e.target.closest('[data-lan-act="retry"]');
+    if (act) { lanLoadLibrary(); return; }
+    const li = e.target.closest('.fx-row');
+    if (li) devRowAction(devState.rows[parseInt(li.getAttribute('data-i'), 10)], false);
+  });
+  list.addEventListener('contextmenu', (e) => {
+    const li = e.target.closest('.fx-row');
+    if (!li) return;
+    e.preventDefault();
+    devRowAction(devState.rows[parseInt(li.getAttribute('data-i'), 10)], true);
+  });
+  const on = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
+  on('fx-shelf-refresh', 'click', shelfRefresh);
+  on('fx-shelf-send-current', 'click', () => {
+    const f = v4CurrentFile();
+    if (!f || !f.path) { showToast('먼저 보낼 책을 열어 주세요.'); return; }
+    shelfSendWithUI(f);
+  });
+  on('fx-lan-connect-btn', 'click', lanConnectFromForm);
+  on('fx-lan-discover', 'click', lanDiscoverWithUI);
+  on('fx-lan-change', 'click', () => { devState.lanEditing = true; renderDevicesView(); });
+  on('fx-lan-refresh', 'click', lanLoadLibrary);
+  on('fx-lan-search', 'input', debounce(renderDevicesView, 150));
+  on('fx-lan-sort', 'change', (e) => { state.settings.lanSort = e.target.value; persistSettingsQuiet(); renderDevicesView(); });
+  const sort = document.getElementById('fx-lan-sort');
+  if (sort) sort.value = state.settings.lanSort || 'date';
+  ['fx-lan-host', 'fx-lan-code'].forEach(id => on(id, 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); lanConnectFromForm(); } }));
+
+  // 설정: 자동 올리기 / 받은 뒤 지우기
+  const auto = document.getElementById('shelf-auto-enable');
+  if (auto) {
+    auto.checked = !!state.settings.shelfAutoUpload;
+    auto.addEventListener('change', () => { state.settings.shelfAutoUpload = auto.checked; persistSettingsQuiet(); if (auto.checked) shelfMaybeAutoUpload(); });
+  }
+  const del = document.getElementById('shelf-delete-enable');
+  if (del) {
+    del.checked = state.settings.shelfDeleteAfterReceive !== false;
+    del.addEventListener('change', () => { state.settings.shelfDeleteAfterReceive = del.checked; persistSettingsQuiet(); });
+  }
+  initLanServeUI();
+}
+
+/* ---------- PC: 폰에서 이 PC 서재 열기 (서버 켜기) ---------- */
+
+async function applyLanServe(enabled) {
+  const info = document.getElementById('lan-serve-info');
+  if (!state.isNative || state.isAndroid || !window.pywebview || !window.pywebview.api || !window.pywebview.api.lan_set_enabled) return;
+  let st = null;
+  try { st = await window.pywebview.api.lan_set_enabled(!!enabled); } catch (e) {}
+  if (!info) return;
+  if (!enabled) { info.innerHTML = ''; return; }
+  if (!st || !st.running) {
+    info.innerHTML = `<span style="color:#dc2626;">${escapeHTML((st && st.error) || '켜지 못했습니다.')}</span>`;
+    return;
+  }
+  const ips = (st.ips || []).join(', ') || '알 수 없음';
+  info.innerHTML = `PC 주소: <b>${escapeHTML(ips)}</b><br>연결 코드: <b style="letter-spacing:2px;">${escapeHTML(st.code)}</b> <button class="toc-small-btn" id="lan-new-code">새 코드</button><br>
+    폰에서 파일 찾기 → 🔄 다른 기기 → 📡 PC 서재에서 위 주소와 코드를 넣으세요. 처음 켤 때 Windows 방화벽 창이 뜨면 <b>개인 네트워크</b>에 허용을 눌러 주세요.`;
+  const btn = document.getElementById('lan-new-code');
+  if (btn) btn.onclick = async () => {
+    try { await window.pywebview.api.lan_new_code(); } catch (e) {}
+    applyLanServe(true);
+    showToast('새 연결 코드를 만들었습니다. 폰에서 새 코드로 다시 연결해 주세요.');
+  };
+}
+
+// 브라우저 모드로 먼저 뜬 뒤 데스크톱 모드로 바뀌어도 다시 불려서 켜지도록 (여러 번 불려도 안전)
+function initLanServeUI() {
+  const group = document.getElementById('lan-serve-group');
+  const isDesktop = state.isNative && !state.isAndroid;
+  if (group) group.style.display = isDesktop ? '' : 'none';
+  const toggle = document.getElementById('lan-serve-enable');
+  if (!toggle || !isDesktop || toggle._bound) return;
+  toggle._bound = true;
+  toggle.checked = !!state.settings.lanServe;
+  toggle.addEventListener('change', () => {
+    state.settings.lanServe = toggle.checked;
+    persistSettingsQuiet();
+    applyLanServe(toggle.checked);
+  });
+  if (state.settings.lanServe) applyLanServe(true);
+}
+
 /* ---------------- 설정 적용 / 초기화 ---------------- */
 
 function applyV4Settings() {
@@ -5376,7 +6228,9 @@ async function initV4Features() {
     initFontUI();
     initClassificationUI();
     initSyncUI();
+    initDevicesUI();
   }
+  initLanServeUI();
   await refreshFontList();
   applyV4Settings();
 }
