@@ -2380,13 +2380,35 @@ function initEventListeners() {
   });
 }
 
+// 책을 보는 중에 포커스가 본문 밖(진행 막대·이전/다음 버튼)에 가 있으면
+// 넘김 키가 진행 막대를 움직이거나 '다음' 버튼을 눌러 읽던 곳에서 크게 벗어나므로, 본문으로 되돌림
+function focusReaderViewport() {
+  if (DOM.readerViewport && DOM.readerViewport.style.display !== 'none') {
+    try { DOM.readerViewport.focus({ preventScroll: true }); } catch (e) {}
+  }
+}
+
 // 키보드 단축키
 window.addEventListener('keydown', (e) => {
   if (explorerState.open) return;
   const hasFile = state.isAndroid ? !!state.androidUri : (state.isNative ? !!state.nativePath : !!state.file);
   if (!hasFile) return;
 
-  if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT' || document.activeElement.type === 'password' || document.activeElement.type === 'url') {
+  const ae = document.activeElement || document.body;
+  // Tab: 사이드바(설정·검색 등) 안이 아니면 포커스가 본문 밖으로 나가지 않게 막음
+  if (e.key === 'Tab') {
+    const inPanel = ae.closest && ae.closest('#sidebar, .fx-sheet-backdrop, .sync-banner');
+    if (!inPanel) {
+      e.preventDefault();
+      e.stopPropagation();
+      focusReaderViewport();
+    }
+    return;
+  }
+
+  // 진행 막대에 포커스가 있어도 넘김 키는 본문이 받음 (아래에서 처리)
+  const onSlider = ae.id === 'progress-slider';
+  if (!onSlider && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) {
     return;
   }
 
@@ -2400,11 +2422,20 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  // 자동 스크롤 중 스페이스는 일시정지 (자동 스크롤 쪽 처리로 넘김)
+  if (typeof autoScroll !== 'undefined' && autoScroll.active && (e.key === ' ' || e.code === 'Space')) {
+    if (ae !== DOM.readerViewport && ae.closest && ae.closest('#viewer-footer, .autoscroll-bar')) focusReaderViewport();
+    return;
+  }
+
   // 숫자패드 방향키 2, 3 (아래), 8, 9 (위) 대응 (e.code와 e.key 모두 체크)
   const isUp = e.key === 'ArrowUp' || e.code === 'ArrowUp' || e.key === 'PageUp' || e.code === 'PageUp' || e.key === '8' || e.code === 'Numpad8' || e.key === '9' || e.code === 'Numpad9';
   const isDown = e.key === 'ArrowDown' || e.code === 'ArrowDown' || e.key === 'PageDown' || e.code === 'PageDown' || e.key === ' ' || e.code === 'Space' || e.key === '2' || e.code === 'Numpad2' || e.key === '3' || e.code === 'Numpad3';
 
   const scrollAmount = DOM.readerViewport.clientHeight * 0.8;
+  if ((isUp || isDown) && ae !== DOM.readerViewport && ae.closest && ae.closest('#viewer-footer, .autoscroll-bar')) {
+    focusReaderViewport(); // 진행 막대·버튼이 키를 받지 않도록
+  }
   if (isUp) {
     e.preventDefault();
     e.stopPropagation();
@@ -2417,6 +2448,17 @@ window.addEventListener('keydown', (e) => {
     addBookmark();
   }
 }, true); // useCapture를 true로 설정하여 캡처링 단계에서 먼저 이벤트를 가로챔
+
+document.addEventListener('DOMContentLoaded', () => {
+  const back = () => setTimeout(focusReaderViewport, 0);
+  ['viewer-footer', 'autoscroll-bar'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('click', back);
+    el.addEventListener('change', back);
+    el.addEventListener('pointerup', back);
+  });
+});
 
 // 볼륨 키 입력을 받아 한 페이지 스크롤 처리 (안드로이드 네이티브 연동)
 window.onVolumeKey = function(direction) {
