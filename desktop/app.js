@@ -797,7 +797,7 @@ function generateFileKey(name, size, lastModified) {
   return `${name}_${size}_${lastModified}`;
 }
 
-const debouncedSyncUpload = debounce(() => syncUploadProgress(false), 3000);
+const debouncedSyncUpload = debounce(() => syncUploadProgress(false), 1500);
 
 // 통합 진행도/설정 보존 함수
 async function saveProgressToStorage() {
@@ -4694,8 +4694,9 @@ function initClassificationUI() {
 
 const GIST_FILE = 'large-text-viewer-progress.json';
 const GIST_DESC = 'Large Text Viewer 읽기 진행도 (자동 관리)';
-const SYNC_MIN_INTERVAL = 20000;
-const syncState = { lastUpload: 0, timer: null, busy: false, lastInfo: '', checkingKey: '', lastCheck: 0, dismissed: {}, uploaded: {} };
+const SYNC_MIN_INTERVAL = 5000;        // 읽기를 멈추면 몇 초 안에 올라가도록
+const SYNC_MIN_INTERVAL_AUTO = 20000;  // 자동 스크롤 중에는 위치가 계속 바뀌므로 덜 자주
+const syncState = { lastUpload: 0, timer: null, busy: false, again: false, lastInfo: '', checkingKey: '', lastCheck: 0, dismissed: {}, uploaded: {} };
 
 function fxTime(ms) {
   const d = new Date(ms);
@@ -5082,8 +5083,11 @@ async function syncUploadProgress(force = false) {
   if (!key) return;
   const s = state.settings;
 
-  // 파일을 연 직후 다른 기기 위치를 확인하는 동안에는 올리지 않음 (최신 기록 덮어쓰기 방지)
-  if (syncState.checkingKey === key) return;
+  // 파일을 연 직후 다른 기기 위치를 확인하는 동안에는 올리지 않고, 확인이 끝난 뒤 다시 올림
+  if (syncState.checkingKey === key) {
+    syncState.again = true;
+    return;
+  }
 
   if ((s.syncProvider || 'gist') === 'server') {
     const entry = currentSyncEntry();
@@ -5098,12 +5102,16 @@ async function syncUploadProgress(force = false) {
     return;
   }
 
-  const wait = SYNC_MIN_INTERVAL - (Date.now() - syncState.lastUpload);
+  const interval = (typeof autoScroll !== 'undefined' && autoScroll.active) ? SYNC_MIN_INTERVAL_AUTO : SYNC_MIN_INTERVAL;
+  const wait = interval - (Date.now() - syncState.lastUpload);
   if (!force && wait > 0) {
     if (!syncState.timer) syncState.timer = setTimeout(() => { syncState.timer = null; syncUploadProgress(true); }, wait);
     return;
   }
-  if (syncState.busy) return;
+  if (syncState.busy) {
+    syncState.again = true; // 지금 올리는 중이면 끝난 뒤 최신 위치로 한 번 더
+    return;
+  }
   syncState.busy = true;
   syncState.lastUpload = Date.now();
   try {
@@ -5126,6 +5134,10 @@ async function syncUploadProgress(force = false) {
     setSyncStatus(`동기화 실패: ${e.message}`);
   } finally {
     syncState.busy = false;
+    if (syncState.again) {
+      syncState.again = false;
+      setTimeout(() => syncUploadProgress(true), 200);
+    }
   }
 }
 
@@ -5168,6 +5180,10 @@ async function checkSyncProgress() {
     return 'error';
   } finally {
     if (syncState.checkingKey === key) syncState.checkingKey = '';
+    if (syncState.again && !syncState.busy) {
+      syncState.again = false;
+      setTimeout(() => syncUploadProgress(true), 200);
+    }
   }
   if (!remote || remote.offset === undefined) return 'none';
   if (syncKeyForCurrent() !== key) return 'none'; // 그 사이 다른 파일을 연 경우
@@ -5198,6 +5214,13 @@ async function checkSyncProgress() {
   if (syncState.dismissed[key] === remoteTime) return 'older';
 
   const otherName = remote.name && remote.name !== f.name ? remote.name : '';
+  if (state.settings.syncAutoJump !== false) {
+    const before = state.currentOffset || 0;
+    await jumpToOffset(remoteOffset);
+    if (syncKeyForCurrent() !== key) return 'none';
+    showSyncBanner(key, remote, remoteOffset, remoteTime, { otherName, approx, jumpedFrom: before });
+    return 'jumped';
+  }
   showSyncBanner(key, remote, remoteOffset, remoteTime, { otherName, approx });
   return 'banner';
 }
@@ -5225,7 +5248,7 @@ function showSyncLinkPrompt(key, fp, cand) {
     syncSetLink(fp, key, e, cand.key);
     syncState.dismissed = {};
     const r = await checkSyncProgress();
-    if (r !== 'banner') showToast(r === 'older' || r === 'same' ? '연결했습니다. 이 기기 위치가 최신이라 그대로 둡니다.' : '연결했습니다.');
+    if (r !== 'banner' && r !== 'jumped') showToast(r === 'older' || r === 'same' ? '연결했습니다. 이 기기 위치가 최신이라 그대로 둡니다.' : '연결했습니다.');
     syncUploadProgress(true);
   };
   banner.querySelector('.sync-no').onclick = () => {
@@ -5244,7 +5267,8 @@ function showSyncBanner(key, remote, remoteOffset, remoteTime, opts = {}) {
   }
   const f = v4CurrentFile();
   const pct = f && f.size ? ((remoteOffset / f.size) * 100).toFixed(1) : '?';
-  const who = remote.device && remote.device !== deviceLabel() ? remote.device : '다른 기기';
+  const sameDevice = !!remote.device && remote.device === deviceLabel();
+  const who = sameDevice ? (opts.otherName ? '이 기기의 다른 파일' : '이 기기') : (remote.device || '다른 기기');
   const icon = who === '휴대폰' ? '📱' : (who === 'PC' ? '💻' : '🔄');
   let chap = '';
   if (tocState.entries.length) {
@@ -5253,10 +5277,26 @@ function showSyncBanner(key, remote, remoteOffset, remoteTime, opts = {}) {
   }
   const named = opts.otherName ? `<div class="sync-banner-sub">이름이 다른 파일: 「${escapeHTML(syncShortName(opts.otherName))}」</div>` : '';
   const about = opts.approx ? '약 ' : '';
+  clearTimeout(banner._t);
+  banner.classList.add('show');
+  if (typeof opts.jumpedFrom === 'number') {
+    // 이미 이동함: 되돌리기만 제공
+    const back = opts.jumpedFrom;
+    banner.innerHTML = `<div class="sync-banner-text">${icon} <b>${escapeHTML(who)}</b>에서 읽던 <b>${about}${pct}%</b>${escapeHTML(chap)}로 이동했어요 · ${fxRelTime(remoteTime)}${named}</div>
+      <div class="sync-banner-actions"><button class="sync-no">되돌리기</button><button class="sync-go">확인</button></div>`;
+    banner._t = setTimeout(() => banner.classList.remove('show'), 15000);
+    banner.querySelector('.sync-go').onclick = () => banner.classList.remove('show');
+    banner.querySelector('.sync-no').onclick = async () => {
+      banner.classList.remove('show');
+      syncState.dismissed[key] = remoteTime;
+      if (syncKeyForCurrent() !== key) return;
+      await jumpToOffset(back);
+      showToast('이 기기에서 읽던 곳으로 되돌렸습니다.');
+    };
+    return;
+  }
   banner.innerHTML = `<div class="sync-banner-text">${icon} <b>${escapeHTML(who)}</b>에서 <b>${about}${pct}%</b>${escapeHTML(chap)}까지 읽었어요 · ${fxRelTime(remoteTime)}${named}</div>
     <div class="sync-banner-actions"><button class="sync-go">이동</button><button class="sync-no">무시</button></div>`;
-  banner.classList.add('show');
-  clearTimeout(banner._t);
   banner._t = setTimeout(() => banner.classList.remove('show'), 20000);
   banner.querySelector('.sync-go').onclick = async () => {
     banner.classList.remove('show');
@@ -5344,7 +5384,7 @@ async function openSyncLinkSheet() {
     syncSetLink(fp, key, it.entry, it.key);
     syncState.dismissed = {};
     const r = await checkSyncProgress();
-    if (r !== 'banner') showToast(r === 'older' || r === 'same' ? '연결했습니다. 이 기기 위치가 최신이라 그대로 둡니다.' : '연결했습니다.');
+    if (r !== 'banner' && r !== 'jumped') showToast(r === 'older' || r === 'same' ? '연결했습니다. 이 기기 위치가 최신이라 그대로 둡니다.' : '연결했습니다.');
     syncUploadProgress(true);
   };
 }
@@ -5352,7 +5392,7 @@ async function openSyncLinkSheet() {
 // 앱으로 돌아왔을 때(폰 복귀 / PC 창 활성화) 다른 기기 진행도 다시 확인
 function maybeCheckSyncOnReturn() {
   if (!syncActive() || !v4CurrentFile()) return;
-  if (Date.now() - syncState.lastCheck < 15000) return;
+  if (Date.now() - syncState.lastCheck < 5000) return;
   checkSyncProgress();
 }
 
@@ -5375,6 +5415,11 @@ function initSyncUI() {
   const token = document.getElementById('sync-gist-token');
   const now = document.getElementById('sync-now-btn');
   const linkBtn = document.getElementById('sync-link-btn');
+  const autoJump = document.getElementById('sync-autojump-enable');
+  if (autoJump) {
+    autoJump.checked = state.settings.syncAutoJump !== false;
+    autoJump.addEventListener('change', () => { state.settings.syncAutoJump = autoJump.checked; persistSettingsQuiet(); });
+  }
   if (linkBtn) linkBtn.addEventListener('click', () => {
     if (!state.settings.syncEnable) { showToast('먼저 동기화를 켜 주세요.'); return; }
     openSyncLinkSheet();
